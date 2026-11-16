@@ -6,6 +6,7 @@ import type {
   CycleNetCandidateCombo,
   CycleNetConfig,
   CycleNetEpochMetric,
+  CycleNetOosTicketBacktest,
   CycleNetTrainingResult,
   CycleRegime,
   Draw,
@@ -16,6 +17,7 @@ import type {
 } from '../types/lottery';
 import {
   getCachedTimeline,
+  getCachedTrainedMlSuite,
   peekCachedTrainedMlSuite,
   META_MODEL_ORDER,
   normalizeBallProbabilities,
@@ -33,8 +35,38 @@ export const DEFAULT_CYCLENET_CONFIG: CycleNetConfig = {
   l2Decay: 0.001,
   noiseSnrThreshold: 1.65,
   sumSigmaBand: 1.5,
+  maxConsecutives: 2,
+  earlyStoppingPatience: 5,
   applyStructuralFilters: true,
 };
+
+interface CycleNetSessionEntry {
+  config: CycleNetConfig;
+  result: CycleNetTrainingResult;
+}
+
+const SESSION_CACHE = new Map<string, CycleNetSessionEntry>();
+
+export function getCachedCycleNetSession(lotteryId: string, poolId: string): CycleNetSessionEntry | null {
+  return SESSION_CACHE.get(`${lotteryId}::${poolId}`) || null;
+}
+
+export function setCachedCycleNetSession(
+  lotteryId: string,
+  poolId: string,
+  config: CycleNetConfig,
+  result: CycleNetTrainingResult
+): void {
+  SESSION_CACHE.set(`${lotteryId}::${poolId}`, { config, result });
+}
+
+function nChooseK(n: number, k: number): number {
+  if (k < 0 || k > n) return 0;
+  if (k === 0 || k === n) return 1;
+  let res = 1;
+  for (let i = 1; i <= k; i++) res = (res * (n - (k - i))) / i;
+  return res;
+}
 
 function createRng(seed: number): () => number {
   let s = seed >>> 0;
@@ -299,15 +331,31 @@ export function computeCycleNoiseDiagnostics(
   const bucketProbsMatrix: number[][] = [];
   const phaseWaveMatrix: Float64Array[] = [];
 
+  const midT = Math.floor(T / 2);
+
   for (let b = 0; b < D; b++) {
     const hits = hitIndicesByBall[b];
     const hitsCount = hits.length;
     const gaps: number[] = [];
+    const gapsH1: number[] = [];
+    const gapsH2: number[] = [];
     for (let i = 1; i < hitsCount; i++) {
-      gaps.push(hits[i] - hits[i - 1]);
+      const g = hits[i] - hits[i - 1];
+      gaps.push(g);
+      if (hits[i] < midT) gapsH1.push(g);
+      else gapsH2.push(g);
     }
     const lastHitIdx = hitsCount > 0 ? hits[hitsCount - 1] : -1;
     const currentLag = lastHitIdx >= 0 ? Math.max(1, T - lastHitIdx) : T + 1;
+
+    const half1Period =
+      gapsH1.length > 0 ? gapsH1.reduce((acc, g) => acc + g, 0) / gapsH1.length : theoreticalMeanGap;
+    const half2Period =
+      gapsH2.length > 0 ? gapsH2.reduce((acc, g) => acc + g, 0) / gapsH2.length : theoreticalMeanGap;
+    const splitHalfStability =
+      gapsH1.length >= 2 && gapsH2.length >= 2
+        ? Math.max(0, 1 - Math.abs(half1Period - half2Period) / Math.max(half1Period, half2Period, 1))
+        : 0.5;
 
     const empiricalRate = T > 0 ? hitsCount / T : p0;
     const meanGap =
@@ -467,9 +515,43 @@ export function computeCycleNoiseDiagnostics(
       gapEntropyRatio,
       spectralSnr,
       permutationPValue,
+      half1Period,
+      half2Period,
+      splitHalfStability,
       regime,
       histogramComparison,
     });
+  }
+
+  // Empirical smoothed Pair Lift Matrix (D x D)
+  const pairLiftMatrix: number[][] = Array.from({ length: D }, () => new Array<number>(D).fill(1));
+  const coCounts = Array.from({ length: D }, () => new Int32Array(D));
+  for (let t = 0; t < T; t++) {
+    const nums = numbersByDraw[t];
+    for (let a = 0; a < nums.length; a++) {
+      const ia = nums[a] - minNum;
+      if (ia < 0 || ia >= D) continue;
+      for (let c = a + 1; c < nums.length; c++) {
+        const ic = nums[c] - minNum;
+        if (ic < 0 || ic >= D) continue;
+        coCounts[ia][ic]++;
+        coCounts[ic][ia]++;
+      }
+    }
+  }
+  const expPairNull = T > 0 ? T * p0 * ((K - 1) / Math.max(1, D - 1)) : 1;
+  for (let i = 0; i < D; i++) {
+    for (let j = i + 1; j < D; j++) {
+      const pi = Math.max(1e-4, ballDiagnostics[i].hitsCount / Math.max(1, T));
+      const pj = Math.max(1e-4, ballDiagnostics[j].hitsCount / Math.max(1, T));
+      const expectedCo = T * pi * pj * ((K - 1) / Math.max(1e-4, K * (D - 1) / D));
+      const priorWeight = 4;
+      const lift =
+        (coCounts[i][j] + priorWeight * Math.max(0.5, expPairNull * 0.1)) /
+        (Math.max(0.5, expectedCo) + priorWeight * Math.max(0.5, expPairNull * 0.1));
+      pairLiftMatrix[i][j] = lift;
+      pairLiftMatrix[j][i] = lift;
+    }
   }
 
   // Compute Cross-Number Cycle Synchrony Matrix (D x D)
@@ -577,6 +659,7 @@ export function computeCycleNoiseDiagnostics(
     theoreticalMeanGap,
     theoreticalCv,
     sumDistribution,
+    pairLiftMatrix,
     ballDiagnostics,
     synchrony: {
       domainSize: D,
@@ -1161,8 +1244,12 @@ export async function trainCycleNeuralNetwork(
   const batchSize = 12;
   const epochHistory: CycleNetEpochMetric[] = [];
 
-  // Keep best validation weights
+  // Keep best validation weights + Early Stopping
   let bestValLoss = Number.POSITIVE_INFINITY;
+  let bestEpoch = 0;
+  let epochsWithoutImprovement = 0;
+  let earlyStopped = false;
+  const patience = config.earlyStoppingPatience > 0 ? config.earlyStoppingPatience : epochs + 1;
   const bestSnapshot = params.map((p) => new Float64Array(p));
 
   for (let epoch = 1; epoch <= epochs; epoch++) {
@@ -1200,9 +1287,13 @@ export async function trainCycleNeuralNetwork(
 
     const trainLogLoss = epochTrainLoss / Math.max(1, effectiveTrainCount * D);
     const valMetrics = evaluateSlice(trainCount, totalSamples);
-    if (valMetrics.logLoss < bestValLoss) {
+    if (valMetrics.logLoss < bestValLoss - 1e-5) {
       bestValLoss = valMetrics.logLoss;
+      bestEpoch = epoch;
+      epochsWithoutImprovement = 0;
       for (let i = 0; i < params.length; i++) bestSnapshot[i].set(params[i]);
+    } else {
+      epochsWithoutImprovement++;
     }
 
     const metric: CycleNetEpochMetric = {
@@ -1217,11 +1308,33 @@ export async function trainCycleNeuralNetwork(
 
     // Yield frame so React renders live convergence and cancel button stays responsive
     await new Promise((resolve) => setTimeout(resolve, 0));
+
+    if (epoch >= 8 && epochsWithoutImprovement >= patience) {
+      earlyStopped = true;
+      break;
+    }
   }
 
   // Restore best validation checkpoint
   for (let i = 0; i < params.length; i++) params[i].set(bestSnapshot[i]);
   const finalVal = evaluateSlice(trainCount, totalSamples);
+
+  // Walk-Forward OOS Ticket Simulation across the unseen 20% validation draws
+  const oosTicketBacktest = simulateOosTicketWalkForward(
+    sortedDraws,
+    sampleX,
+    sampleY,
+    trainCount,
+    totalSamples,
+    minNum,
+    D,
+    K,
+    gapSeqLen,
+    diagnosticsSnapshot,
+    config,
+    forwardDraw,
+    probsBuf
+  );
 
   // Forward pass on upcoming next draw to capture calibrated probabilities & Cross-Number Attention Matrix
   forwardDraw(nextDrawX);
@@ -1273,11 +1386,13 @@ export async function trainCycleNeuralNetwork(
     partnerScores.sort((a, b) => b.weight - a.weight);
     const attentionBoost = incomingAttn / Math.max(1e-6, K * (1 / D));
 
+    const stability = diag?.splitHalfStability ?? 0.5;
     const jointScore =
       Math.log(Math.max(1e-6, prob)) +
       0.32 * phaseScore +
-      0.22 * (lowNoiseWeight - 1) +
-      0.25 * (attentionBoost - 1);
+      0.20 * (lowNoiseWeight - 1) +
+      0.22 * (attentionBoost - 1) +
+      0.18 * (stability - 0.5);
 
     ballPredictions.push({
       number: num,
@@ -1338,11 +1453,13 @@ export async function trainCycleNeuralNetwork(
     ballPredictions,
     diagByNum,
     attentionMatrix,
+    diagnosticsSnapshot.pairLiftMatrix,
     minNum,
     K,
     meanSum,
     stdSum,
     config.sumSigmaBand,
+    config.maxConsecutives,
     config.applyStructuralFilters
   );
 
@@ -1368,6 +1485,8 @@ export async function trainCycleNeuralNetwork(
     valDraws: valCount,
     paramCount,
     fitTimeMs: Math.round(performance.now() - tStart),
+    bestEpoch: bestEpoch || epochHistory.length,
+    earlyStopped,
     epochHistory,
     finalValLogLoss: finalVal.logLoss,
     finalValBrier: finalVal.brier,
@@ -1381,34 +1500,252 @@ export async function trainCycleNeuralNetwork(
     attentionMatrix,
     ballPredictions,
     candidateCombos,
+    oosTicketBacktest,
   };
+}
+
+function simulateOosTicketWalkForward(
+  sortedDraws: Draw[],
+  sampleX: Float64Array[],
+  sampleY: Float64Array[],
+  trainCount: number,
+  totalSamples: number,
+  minNum: number,
+  D: number,
+  K: number,
+  gapSeqLen: number,
+  diagnosticsSnapshot: CycleAnalysisSnapshot,
+  config: CycleNetConfig,
+  forwardDraw: (x: Float64Array) => void,
+  probsBuf: Float64Array
+): CycleNetOosTicketBacktest {
+  const drawsTested = Math.max(0, totalSamples - trainCount);
+  const featDim = gapSeqLen + 11;
+  const hitCountsByBin = new Array<number>(K + 1).fill(0);
+  let totalTicketHits = 0;
+  let totalTop10Hits = 0;
+  let maxHitsInDraw = 0;
+  let bestDrawDate: string | null = null;
+  const topN = Math.min(D, 10);
+
+  const diagByNum = new Map(diagnosticsSnapshot.ballDiagnostics.map((d) => [d.number, d]));
+  const meanSum = diagnosticsSnapshot.sumDistribution.meanSum;
+  const stdSum = diagnosticsSnapshot.sumDistribution.stdSum;
+  const sumMin = Math.round(meanSum - config.sumSigmaBand * stdSum);
+  const sumMax = Math.round(meanSum + config.sumSigmaBand * stdSum);
+
+  const offsetDraw = sortedDraws.length - totalSamples;
+
+  for (let idx = trainCount; idx < totalSamples; idx++) {
+    forwardDraw(sampleX[idx]);
+    const x = sampleX[idx];
+    const y = sampleY[idx];
+
+    const scored: { num: number; prob: number; score: number }[] = [];
+    for (let b = 0; b < D; b++) {
+      const p = probsBuf[b];
+      const base = b * featDim;
+      const sin1 = x[base + gapSeqLen + 1];
+      const cos1 = x[base + gapSeqLen + 2];
+      const phaseCloseness = 0.5 * (cos1 + 1); // cos(2*pi*phase) peaks at phase=0,1,2
+      const snr = diagByNum.get(minNum + b)?.spectralSnr ?? 1.0;
+      const s = Math.log(Math.max(1e-6, p)) + 0.25 * phaseCloseness + 0.1 * (snr - 1) + 0.05 * sin1;
+      scored.push({ num: minNum + b, prob: p, score: s });
+    }
+
+    // Top-10 probability capture
+    const byProb = scored.slice().sort((a, b) => b.prob - a.prob);
+    for (let i = 0; i < topN; i++) {
+      if (y[byProb[i].num - minNum] === 1) totalTop10Hits++;
+    }
+
+    // Select Ticket #1 respecting sum band + parity quickly
+    scored.sort((a, b) => b.score - a.score);
+    const chosen = scored.slice(0, K);
+    if (config.applyStructuralFilters && K >= 3) {
+      for (let step = 0; step < K * 2; step++) {
+        const curSum = chosen.reduce((a, c) => a + c.num, 0);
+        if (curSum >= sumMin && curSum <= sumMax) break;
+        const needLower = curSum > sumMax;
+        let bestOut = -1;
+        let bestIn: { num: number; prob: number; score: number } | null = null;
+        let bestGain = -Infinity;
+        const chosenSet = new Set(chosen.map((c) => c.num));
+        for (let oi = 0; oi < chosen.length; oi++) {
+          for (const cand of scored.slice(0, Math.min(D, K + 12))) {
+            if (chosenSet.has(cand.num)) continue;
+            if (needLower && cand.num >= chosen[oi].num) continue;
+            if (!needLower && cand.num <= chosen[oi].num) continue;
+            const nextSum = curSum - chosen[oi].num + cand.num;
+            if (Math.abs(nextSum - meanSum) >= Math.abs(curSum - meanSum)) continue;
+            const g = cand.score - chosen[oi].score;
+            if (g > bestGain) {
+              bestGain = g;
+              bestOut = oi;
+              bestIn = cand;
+            }
+          }
+        }
+        if (bestOut >= 0 && bestIn) chosen[bestOut] = bestIn;
+        else break;
+      }
+    }
+
+    let hits = 0;
+    for (const c of chosen) {
+      if (y[c.num - minNum] === 1) hits++;
+    }
+    hitCountsByBin[hits]++;
+    totalTicketHits += hits;
+    if (hits > maxHitsInDraw) {
+      maxHitsInDraw = hits;
+      const dObj = sortedDraws[offsetDraw + idx];
+      bestDrawDate = dObj?.draw_date || null;
+    }
+  }
+
+  const totalCombos = Math.max(1, nChooseK(D, K));
+  const hitDistribution = hitCountsByBin.map((count, h) => {
+    const theoP = (nChooseK(K, h) * nChooseK(D - K, K - h)) / totalCombos;
+    return {
+      hits: h,
+      count,
+      pct: drawsTested > 0 ? (count / drawsTested) * 100 : 0,
+      theoreticalPct: theoP * 100,
+    };
+  });
+
+  const theoreticalAvgHits = (K * K) / Math.max(1, D);
+  const theoreticalAtLeast1HitPct = (1 - (hitDistribution[0]?.theoreticalPct ?? 0) / 100) * 100;
+  const theoreticalAtLeast2HitsPct = hitDistribution
+    .filter((b) => b.hits >= 2)
+    .reduce((acc, b) => acc + b.theoreticalPct, 0);
+
+  const atLeast1Count = hitCountsByBin.slice(1).reduce((a, b) => a + b, 0);
+  const atLeast2Count = hitCountsByBin.slice(2).reduce((a, b) => a + b, 0);
+
+  return {
+    drawsTested,
+    avgHitsPerDraw: drawsTested > 0 ? totalTicketHits / drawsTested : 0,
+    theoreticalAvgHits,
+    atLeast1HitPct: drawsTested > 0 ? (atLeast1Count / drawsTested) * 100 : 0,
+    theoreticalAtLeast1HitPct,
+    atLeast2HitsPct: drawsTested > 0 ? (atLeast2Count / drawsTested) * 100 : 0,
+    theoreticalAtLeast2HitsPct,
+    top10CapturePct: drawsTested > 0 ? (totalTop10Hits / (drawsTested * K)) * 100 : 0,
+    theoreticalTop10Pct: (topN / Math.max(1, D)) * 100,
+    maxHitsInDraw,
+    bestDrawDate,
+    hitDistribution,
+  };
+}
+
+export async function computeEnsembleBenchmarkOnDemand(
+  draws: Draw[],
+  pool: Pool,
+  valDrawsCount: number,
+  lookbackDraws: number = 0
+): Promise<{ name: string; logLoss: number; brierScore: number } | null> {
+  const { sortedDraws, numbersByDraw } = getSortedPoolDraws(draws, pool, lookbackDraws);
+  if (sortedDraws.length < 60) return null;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const minNum = pool.minimum;
+  const maxNum = pool.maximum;
+  const D = Math.max(1, maxNum - minNum + 1);
+  const K = Math.max(1, pool.numbers_drawn);
+  const p0 = Math.min(0.95, Math.max(0.01, K / D));
+
+  const validDraws = numbersByDraw.map((nums, idx) => ({ drawIndex: idx, nums }));
+  const { signature, timeline } = getCachedTimeline(validDraws, minNum, maxNum, K);
+  const ensTrainEnd = Math.max(20, validDraws.length - valDrawsCount);
+  const trainedSuite = getCachedTrainedMlSuite(signature, timeline, ensTrainEnd, minNum, maxNum, K);
+
+  let ensLoss = 0;
+  let ensBrier = 0;
+  let ensTotal = 0;
+  for (let s = ensTrainEnd; s < validDraws.length; s++) {
+    const targetSet = timeline.targetsByDraw.get(s);
+    if (!targetSet) continue;
+    const preds = trainedSuite.predictDrawFromTimeline(s, false);
+    for (let num = minNum; num <= maxNum; num++) {
+      let sumP = 0;
+      for (const mId of META_MODEL_ORDER) sumP += preds[mId][num] ?? p0;
+      const avgP = sumP / META_MODEL_ORDER.length;
+      const y = targetSet.has(num) ? 1 : 0;
+      ensLoss += bceLoss(avgP, y);
+      ensBrier += (avgP - y) * (avgP - y);
+      ensTotal++;
+    }
+  }
+  if (ensTotal === 0) return null;
+  return {
+    name: 'Ensamble Base (7 Modelos)',
+    logLoss: ensLoss / ensTotal,
+    brierScore: ensBrier / ensTotal,
+  };
+}
+
+function maxConsecutiveRun(nums: number[]): number {
+  if (nums.length === 0) return 0;
+  let maxRun = 1;
+  let run = 1;
+  for (let i = 1; i < nums.length; i++) {
+    if (nums[i] === nums[i - 1] + 1) {
+      run++;
+      if (run > maxRun) maxRun = run;
+    } else {
+      run = 1;
+    }
+  }
+  return maxRun;
+}
+
+function countDecades(nums: number[]): number {
+  const decs = new Set<number>();
+  for (const n of nums) decs.add(Math.floor((n - 1) / 10));
+  return decs.size;
 }
 
 export function selectCycleNetCombinations(
   ballPredictions: CycleNetBallPrediction[],
   diagByNum: Map<number, BallCycleDiagnostic>,
   attentionMatrix: number[][],
+  pairLiftMatrix: number[][],
   minNum: number,
   K: number,
   meanSum: number,
   stdSum: number,
   sumSigmaBand: number = 1.5,
+  maxConsecutives: number = 2,
   applyStructuralFilters: boolean = true
 ): CycleNetCandidateCombo[] {
   const clampedSigma = Math.max(0.75, Math.min(3.0, sumSigmaBand));
   const sumRangeMin = Math.round(meanSum - clampedSigma * stdSum);
   const sumRangeMax = Math.round(meanSum + clampedSigma * stdSum);
+  const domainSize = ballPredictions.length;
 
   const sorted = ballPredictions.slice().sort((a, b) => b.jointScore - a.jointScore);
-  const poolSize = Math.min(sorted.length, Math.max(K + 6, 16));
-  const topPool = sorted.slice(0, poolSize);
+  // Build balanced pool: Top-12 overall + up to 5 top candidates from underrepresented low/mid/high zones
+  const topMap = new Map<number, CycleNetBallPrediction>();
+  for (const item of sorted.slice(0, Math.min(sorted.length, Math.max(K + 6, 13)))) {
+    topMap.set(item.number, item);
+  }
+  if (sorted.length > 16) {
+    const midPoint = minNum + domainSize / 2;
+    for (const item of sorted) {
+      if (topMap.size >= 17) break;
+      if (item.number < midPoint && !topMap.has(item.number)) topMap.set(item.number, item);
+    }
+  }
+  const topPool = Array.from(topMap.values());
 
   const combos: CycleNetCandidateCombo[] = [];
   const chosen = new Array<CycleNetBallPrediction>(K);
   let visited = 0;
 
   const explore = (startIdx: number, depth: number) => {
-    if (visited >= 6000 || combos.length >= 1200) return;
+    if (visited >= 7500 || combos.length >= 1500) return;
     if (depth === K) {
       visited++;
       const nums = chosen.map((c) => c.number).sort((a, b) => a - b);
@@ -1417,10 +1754,14 @@ export function selectCycleNetCombinations(
       const inSumRange = sum >= sumRangeMin && sum <= sumRangeMax;
       const evenCount = nums.filter((n) => n % 2 === 0).length;
       const oddCount = K - evenCount;
+      const consecRun = maxConsecutiveRun(nums);
+      const decadesCovered = countDecades(nums);
 
       if (applyStructuralFilters && K >= 3) {
         if (!inSumRange) return;
         if (evenCount === 0 || oddCount === 0) return;
+        if (maxConsecutives > 0 && consecRun > maxConsecutives) return;
+        if (domainSize >= 30 && K >= 5 && decadesCovered < 3) return;
       }
 
       let jointSum = 0;
@@ -1428,6 +1769,7 @@ export function selectCycleNetCombinations(
       let phaseSum = 0;
       let snrSum = 0;
       let attnPairSum = 0;
+      let liftPairSum = 0;
       let pairCount = 0;
 
       for (let i = 0; i < K; i++) {
@@ -1442,13 +1784,20 @@ export function selectCycleNetCombinations(
           const idxJ = chosen[j].number - minNum;
           if (idxI >= 0 && idxJ >= 0 && idxI < attentionMatrix.length && idxJ < attentionMatrix.length) {
             attnPairSum += 0.5 * (attentionMatrix[idxI][idxJ] + attentionMatrix[idxJ][idxI]);
+            liftPairSum += pairLiftMatrix[idxI]?.[idxJ] ?? 1.0;
             pairCount++;
           }
         }
       }
 
       const meanAttn = pairCount > 0 ? attnPairSum / pairCount : 0;
-      const comboScore = jointSum / K + meanAttn * 2.5 - Math.abs(sumZ) * 0.08;
+      const meanLift = pairCount > 0 ? liftPairSum / pairCount : 1.0;
+      const comboScore =
+        jointSum / K +
+        meanAttn * 2.4 +
+        (meanLift - 1) * 0.35 +
+        (decadesCovered >= 4 ? 0.04 : 0) -
+        Math.abs(sumZ) * 0.08;
 
       const matureBalls = nums.filter((n) => {
         const ph = diagByNum.get(n)?.phase ?? 0;
@@ -1457,9 +1806,9 @@ export function selectCycleNetCombinations(
       const lowNoiseBalls = nums.filter((n) => (diagByNum.get(n)?.regime ?? 'noise') !== 'noise').length;
 
       const reasons: string[] = [
-        `${matureBalls}/${K} bolas en ventana de fase (φ 0.80–1.35)`,
-        `SNR espectral medio ${(snrSum / K).toFixed(2)}x · ${lowNoiseBalls}/${K} fuera de ruido puro`,
-        `Suma ${sum} (rango ${sumRangeMin}–${sumRangeMax}, Z=${sumZ >= 0 ? '+' : ''}${sumZ.toFixed(2)}) · Atención ${(meanAttn * 100).toFixed(2)}%`,
+        `${matureBalls}/${K} en fase · ${lowNoiseBalls}/${K} con señal/mixto · ${decadesCovered} decenas (máx ${consecRun} consec.)`,
+        `Lift pares ${meanLift.toFixed(2)}x · Atención ${(meanAttn * 100).toFixed(2)}% · SNR ${(snrSum / K).toFixed(2)}x`,
+        `Suma ${sum} (rango ${sumRangeMin}–${sumRangeMax}, Z=${sumZ >= 0 ? '+' : ''}${sumZ.toFixed(2)})`,
       ];
 
       combos.push({
@@ -1470,6 +1819,9 @@ export function selectCycleNetCombinations(
         meanPhase: phaseSum / K,
         meanSnr: snrSum / K,
         meanAttentionSynergy: meanAttn,
+        meanPairLift: meanLift,
+        maxConsecRun: consecRun,
+        decadesCovered,
         sum,
         sumZScore: sumZ,
         inSumRange,
@@ -1489,7 +1841,7 @@ export function selectCycleNetCombinations(
 
   explore(0, 0);
 
-  // If topPool couldn't satisfy the sum band, repair deterministically using remaining sorted balls
+  // If filters were too strict, repair deterministically using remaining sorted balls
   if (combos.length === 0 && sorted.length >= K) {
     const picked = sorted.slice(0, K);
     const chosenSet = new Set(picked.map((p) => p.number));
@@ -1511,7 +1863,7 @@ export function selectCycleNetCombinations(
           const distBefore = Math.abs(curSum - meanSum);
           const distAfter = Math.abs(nextSum - meanSum);
           if (distAfter >= distBefore) continue;
-          const score = cand.jointScore - outBall.jointScore - distAfter / Math.max(1, stdSum) * 0.25;
+          const score = cand.jointScore - outBall.jointScore - (distAfter / Math.max(1, stdSum)) * 0.25;
           if (score > bestDeltaScore) {
             bestDeltaScore = score;
             bestOutIdx = outIdx;
@@ -1541,6 +1893,9 @@ export function selectCycleNetCombinations(
       meanPhase: picked.reduce((a, b) => a + (diagByNum.get(b.number)?.phase ?? 1), 0) / K,
       meanSnr: picked.reduce((a, b) => a + (diagByNum.get(b.number)?.spectralSnr ?? 1), 0) / K,
       meanAttentionSynergy: 0,
+      meanPairLift: 1.0,
+      maxConsecRun: maxConsecutiveRun(fallbackNums),
+      decadesCovered: countDecades(fallbackNums),
       sum,
       sumZScore: sumZ,
       inSumRange: inRange,

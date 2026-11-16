@@ -799,6 +799,9 @@ export interface BallCycleDiagnostic {
   gapEntropyRatio: number;
   spectralSnr: number;
   permutationPValue: number;
+  half1Period: number;
+  half2Period: number;
+  splitHalfStability: number;
   regime: CycleRegime;
   histogramComparison: BallGapBucketComparison[];
 }
@@ -871,6 +874,7 @@ export interface CycleAnalysisSnapshot {
   theoreticalMeanGap: number;
   theoreticalCv: number;
   sumDistribution: DrawSumDistributionStats;
+  pairLiftMatrix: number[][];
   ballDiagnostics: BallCycleDiagnostic[];
   synchrony: CrossNumberSynchronySummary;
 }
@@ -885,6 +889,8 @@ export interface CycleNetConfig {
   l2Decay: number;
   noiseSnrThreshold: number;
   sumSigmaBand: number;
+  maxConsecutives: number;
+  earlyStoppingPatience: number;
   applyStructuralFilters: boolean;
 }
 
@@ -911,11 +917,15 @@ export interface CycleNetBallPrediction {
 export interface CycleNetCandidateCombo {
   rank: number;
   numbers: number[];
+  bonusNumbers?: number[];
   jointScore: number;
   meanProb: number;
   meanPhase: number;
   meanSnr: number;
   meanAttentionSynergy: number;
+  meanPairLift: number;
+  maxConsecRun: number;
+  decadesCovered: number;
   sum: number;
   sumZScore: number;
   inSumRange: boolean;
@@ -923,6 +933,21 @@ export interface CycleNetCandidateCombo {
   sumRangeMax: number;
   parity: string;
   reasons: string[];
+}
+
+export interface CycleNetOosTicketBacktest {
+  drawsTested: number;
+  avgHitsPerDraw: number;
+  theoreticalAvgHits: number;
+  atLeast1HitPct: number;
+  theoreticalAtLeast1HitPct: number;
+  atLeast2HitsPct: number;
+  theoreticalAtLeast2HitsPct: number;
+  top10CapturePct: number;
+  theoreticalTop10Pct: number;
+  maxHitsInDraw: number;
+  bestDrawDate: string | null;
+  hitDistribution: { hits: number; count: number; pct: number; theoreticalPct: number }[];
 }
 
 export interface CycleNetTrainingResult {
@@ -937,6 +962,8 @@ export interface CycleNetTrainingResult {
   valDraws: number;
   paramCount: number;
   fitTimeMs: number;
+  bestEpoch: number;
+  earlyStopped: boolean;
   epochHistory: CycleNetEpochMetric[];
   finalValLogLoss: number;
   finalValBrier: number;
@@ -954,6 +981,13 @@ export interface CycleNetTrainingResult {
   attentionMatrix: number[][];
   ballPredictions: CycleNetBallPrediction[];
   candidateCombos: CycleNetCandidateCombo[];
+  oosTicketBacktest: CycleNetOosTicketBacktest;
+  coupledSecondaryPool?: {
+    poolId: string;
+    poolKind: PoolKind;
+    numbers: number[];
+    meanProb: number;
+  } | null;
 }
 
 

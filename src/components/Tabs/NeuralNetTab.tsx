@@ -15,8 +15,11 @@ import {
 import { LottoStorage } from '../../services/storage';
 import {
   computeCycleNoiseDiagnostics,
+  computeEnsembleBenchmarkOnDemand,
   DEFAULT_CYCLENET_CONFIG,
+  getCachedCycleNetSession,
   selectCycleNetCombinations,
+  setCachedCycleNetSession,
   trainCycleNeuralNetwork,
 } from '../../services/cycleNeuralEngine';
 import { LottoBall } from '../LottoBall';
@@ -28,8 +31,11 @@ import {
   Copy,
   Crosshair,
   Grid,
+  Layers,
   Play,
+  RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sliders,
   Square,
   TrendingDown,
@@ -51,6 +57,7 @@ type SortKey =
   | 'cvRatio'
   | 'spectralSnr'
   | 'permutationPValue'
+  | 'splitHalfStability'
   | 'probability';
 
 const PRESETS: Record<'conservador' | 'equilibrado' | 'profundo', Partial<CycleNetConfig>> = {
@@ -104,6 +111,8 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
   );
   const [selectedPoolId, setSelectedPoolId] = useState<string>('main');
   const [isTraining, setIsTraining] = useState<boolean>(false);
+  const [isBenchmarkingEnsemble, setIsBenchmarkingEnsemble] = useState<boolean>(false);
+  const [isCouplingSecondary, setIsCouplingSecondary] = useState<boolean>(false);
   const [liveEpochs, setLiveEpochs] = useState<CycleNetEpochMetric[]>([]);
   const [trainingResult, setTrainingResult] = useState<CycleNetTrainingResult | null>(null);
   const [trainError, setTrainError] = useState<string | null>(null);
@@ -145,20 +154,50 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
     return found || activeRuleset.pools[0];
   }, [activeRuleset, selectedPoolId]);
 
-  // Reset training state cleanly when lottery or pool changes
+  const secondaryPool: Pool | null = useMemo(() => {
+    if (activeRuleset.pools.length <= 1 || activePool.kind !== 'primary') return null;
+    return activeRuleset.pools.find((p) => p.pool_id !== activePool.pool_id) || null;
+  }, [activeRuleset, activePool]);
+
+  // Hydrate cached CycleNet session when switching tabs, lotteries, or pools
   useEffect(() => {
     cancelRef.current = true;
     setIsTraining(false);
-    setTrainingResult(null);
+    setIsBenchmarkingEnsemble(false);
+    setIsCouplingSecondary(false);
     setLiveEpochs([]);
     setTrainError(null);
     setHoveredCell(null);
     setHoveredEpochIdx(null);
-    setMatrixMode('synchrony');
-    if (!activeRuleset.pools.some((p) => p.pool_id === selectedPoolId)) {
-      setSelectedPoolId(activeRuleset.pools[0]?.pool_id || 'main');
+
+    const targetPoolId = activeRuleset.pools.some((p) => p.pool_id === selectedPoolId)
+      ? selectedPoolId
+      : activeRuleset.pools[0]?.pool_id || 'main';
+    if (targetPoolId !== selectedPoolId) {
+      setSelectedPoolId(targetPoolId);
+    }
+
+    const cached = getCachedCycleNetSession(selectedLotteryId, targetPoolId);
+    if (cached) {
+      setConfig(cached.config);
+      setTrainingResult(cached.result);
+      setMatrixMode('attention');
+    } else {
+      setTrainingResult(null);
+      setMatrixMode('synchrony');
     }
   }, [selectedLotteryId, activeRuleset, selectedPoolId]);
+
+  // Keep SESSION_CACHE updated when post-training structural parameters (sumSigmaBand, maxConsecutives, etc.) change
+  useEffect(() => {
+    if (
+      trainingResult &&
+      trainingResult.lotteryId === selectedLotteryId &&
+      trainingResult.poolId === activePool.pool_id
+    ) {
+      setCachedCycleNetSession(selectedLotteryId, activePool.pool_id, config, trainingResult);
+    }
+  }, [config, trainingResult, selectedLotteryId, activePool.pool_id]);
 
   // Compute causal periodicity, noise ratios, sum distribution & cross-number synchrony immediately
   const diagnostics: CycleAnalysisSnapshot = useMemo(() => {
@@ -214,11 +253,13 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
       trainingResult.ballPredictions,
       diagByNum,
       trainingResult.attentionMatrix,
+      diagnostics.pairLiftMatrix,
       activePool.minimum,
       activePool.numbers_drawn,
       diagnostics.sumDistribution.meanSum,
       diagnostics.sumDistribution.stdSum,
       config.sumSigmaBand,
+      config.maxConsecutives,
       config.applyStructuralFilters
     );
   }, [
@@ -226,9 +267,11 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
     activePool.minimum,
     activePool.numbers_drawn,
     diagnostics.ballDiagnostics,
+    diagnostics.pairLiftMatrix,
     diagnostics.sumDistribution.meanSum,
     diagnostics.sumDistribution.stdSum,
     config.sumSigmaBand,
+    config.maxConsecutives,
     config.applyStructuralFilters,
   ]);
 
@@ -288,6 +331,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
       );
       if (!cancelRef.current) {
         setTrainingResult(result);
+        setCachedCycleNetSession(selectedLotteryId, activePool.pool_id, config, result);
         setMatrixMode('attention');
       }
     } catch (err) {
@@ -297,13 +341,99 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
     }
   };
 
+  const handleBenchmarkEnsemble = async () => {
+    if (!trainingResult || isBenchmarkingEnsemble) return;
+    setIsBenchmarkingEnsemble(true);
+    try {
+      const bench = await computeEnsembleBenchmarkOnDemand(
+        activeDraws,
+        activePool,
+        trainingResult.valDraws,
+        config.lookbackDraws
+      );
+      if (bench) {
+        const updated: CycleNetTrainingResult = {
+          ...trainingResult,
+          ensembleBenchmark: bench,
+        };
+        setTrainingResult(updated);
+        setCachedCycleNetSession(selectedLotteryId, activePool.pool_id, config, updated);
+      }
+    } finally {
+      setIsBenchmarkingEnsemble(false);
+    }
+  };
+
+  const handleCoupleSecondaryPool = async () => {
+    if (!trainingResult || !secondaryPool || isCouplingSecondary) return;
+    setIsCouplingSecondary(true);
+    try {
+      const secDiag = computeCycleNoiseDiagnostics(
+        activeDraws,
+        selectedLotteryId,
+        secondaryPool,
+        config.lookbackDraws,
+        config.noiseSnrThreshold,
+        config.sumSigmaBand
+      );
+      if (secDiag.drawsAnalyzed < 30) {
+        setTrainError(`No hay suficientes sorteos en ${secondaryPool.pool_id} para acoplar.`);
+        return;
+      }
+      const secConfig: CycleNetConfig = {
+        ...config,
+        epochs: Math.min(config.epochs, 18),
+        hiddenDim: Math.min(config.hiddenDim, 16),
+      };
+      const secRes = await trainCycleNeuralNetwork(
+        activeDraws,
+        selectedLotteryId,
+        secondaryPool,
+        secConfig,
+        secDiag
+      );
+      const secNums =
+        secRes.candidateCombos[0]?.numbers ||
+        secRes.ballPredictions
+          .slice()
+          .sort((a, b) => b.jointScore - a.jointScore)
+          .slice(0, secondaryPool.numbers_drawn)
+          .map((p) => p.number)
+          .sort((a, b) => a - b);
+      const secMeanProb =
+        secRes.ballPredictions
+          .filter((p) => secNums.includes(p.number))
+          .reduce((a, b) => a + b.probability, 0) / Math.max(1, secNums.length);
+
+      const updated: CycleNetTrainingResult = {
+        ...trainingResult,
+        coupledSecondaryPool: {
+          poolId: secondaryPool.pool_id,
+          poolKind: secondaryPool.kind,
+          numbers: secNums,
+          meanProb: secMeanProb,
+        },
+      };
+      setTrainingResult(updated);
+      setCachedCycleNetSession(selectedLotteryId, activePool.pool_id, config, updated);
+    } catch (err) {
+      setTrainError(err instanceof Error ? err.message : 'Error al acoplar bombo secundario.');
+    } finally {
+      setIsCouplingSecondary(false);
+    }
+  };
+
   const handleCancelTraining = () => {
     cancelRef.current = true;
     setIsTraining(false);
   };
 
-  const handleCopyCombo = (rank: number, nums: number[]) => {
-    navigator.clipboard.writeText(nums.join(', '));
+  const handleCopyCombo = (rank: number, nums: number[], bonusNums?: number[], bonusLabel?: string) => {
+    const text =
+      bonusNums && bonusNums.length > 0
+        ? `${nums.join(', ')} | ${bonusLabel || 'Extra'}: ${bonusNums.join(', ')}`
+        : nums.join(', ');
+    navigator.clipboard.writeText(text);
     setCopiedComboRank(rank);
     setTimeout(() => setCopiedComboRank(null), 1800);
   };
@@ -710,6 +840,64 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                 <span>μ={diagnostics.sumDistribution.meanSum.toFixed(1)}</span>
               </div>
             </div>
+
+            <div>
+              <div className="flex justify-between text-[11px] font-mono mb-1">
+                <span className="text-slate-400">Máx. Consecutivos en Boleto</span>
+                <span className="text-cyan-300 tabular-nums">
+                  {config.maxConsecutives === 0 ? 'Sin límite' : `≤ ${config.maxConsecutives} seguidos`}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {[
+                  { val: 0, label: 'Libre' },
+                  { val: 1, label: '≤1' },
+                  { val: 2, label: '≤2' },
+                  { val: 3, label: '≤3' },
+                ].map((opt) => (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => setConfig((c) => ({ ...c, maxConsecutives: opt.val }))}
+                    className={`py-1 text-[11px] font-mono rounded border cursor-pointer ${
+                      config.maxConsecutives === opt.val
+                        ? 'bg-slate-800 border-cyan-500 text-cyan-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="flex justify-between text-[11px] font-mono mb-1">
+                <span className="text-slate-400">Parada Temprana (OOS)</span>
+                <span className="text-cyan-300 tabular-nums">
+                  {config.earlyStoppingPatience === 0
+                    ? 'Desactivada'
+                    : `${config.earlyStoppingPatience} épocas`}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {[0, 4, 5, 8].map((pat) => (
+                  <button
+                    key={pat}
+                    type="button"
+                    disabled={isTraining}
+                    onClick={() => setConfig((c) => ({ ...c, earlyStoppingPatience: pat }))}
+                    className={`py-1 text-[11px] font-mono rounded border cursor-pointer ${
+                      config.earlyStoppingPatience === pat
+                        ? 'bg-slate-800 border-cyan-500 text-cyan-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {pat === 0 ? 'Off' : `${pat} ép`}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           {/* Combo Structural Filter Toggle */}
@@ -721,7 +909,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
               className="mt-0.5 accent-cyan-500"
             />
             <span className="text-xs text-slate-300 leading-snug">
-              Respetar rango de suma [{diagnostics.sumDistribution.rangeMin}–{diagnostics.sumDistribution.rangeMax}] y paridad equilibrada en combinaciones
+              Respetar rango de suma [{diagnostics.sumDistribution.rangeMin}–{diagnostics.sumDistribution.rangeMax}], paridad, decenas y máx. consecutivos
             </span>
           </label>
 
@@ -775,6 +963,15 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                 <span>Bolas Azar Puro:</span>
                 <span className="text-rose-400 tabular-nums">{diagnostics.synchrony.noiseBallsCount}</span>
               </div>
+              {trainingResult && (
+                <div className="flex justify-between pt-1 border-t border-slate-800/70">
+                  <span>Checkpoint Óptimo:</span>
+                  <span className="text-cyan-300 tabular-nums">
+                    Época {trainingResult.bestEpoch}/{trainingResult.epochHistory.length}
+                    {trainingResult.earlyStopped ? ' (Early Stop)' : ''}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         </aside>
@@ -970,15 +1167,33 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                   </div>
                 </div>
 
-                <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
-                  <div className="text-[10px] uppercase text-slate-400">Ensamble 7 Modelos</div>
+                <div className="bg-slate-900 border border-slate-800 rounded p-2.5 flex flex-col justify-between">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] uppercase text-slate-400">Ensamble 7 Modelos</span>
+                    {trainingResult && !trainingResult.ensembleBenchmark && (
+                      <button
+                        type="button"
+                        disabled={isBenchmarkingEnsemble}
+                        onClick={handleBenchmarkEnsemble}
+                        className="text-[10px] font-mono text-cyan-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-2.5 h-2.5 ${isBenchmarkingEnsemble ? 'animate-spin' : ''}`} />
+                        {isBenchmarkingEnsemble ? 'Calc...' : 'Comparar'}
+                      </button>
+                    )}
+                  </div>
                   <div className="text-lg font-bold text-slate-100 mt-0.5">
                     {trainingResult?.ensembleBenchmark
                       ? trainingResult.ensembleBenchmark.logLoss.toFixed(5)
                       : '—'}
                   </div>
-                  <div className="text-[11px] text-slate-400">
-                    {trainingResult
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {trainingResult?.ensembleBenchmark
+                      ? `Brier ${trainingResult.ensembleBenchmark.brierScore.toFixed(5)} · Δ ${(
+                          (trainingResult.finalValLogLoss - trainingResult.ensembleBenchmark.logLoss) *
+                          1000
+                        ).toFixed(2)}m`
+                      : trainingResult
                       ? `${trainingResult.paramCount.toLocaleString()} páram · ${trainingResult.fitTimeMs} ms`
                       : 'Requiere entrenar'}
                   </div>
@@ -1023,6 +1238,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                         { key: 'cvRatio', label: 'CV/Azar' },
                         { key: 'spectralSnr', label: 'SNR' },
                         { key: 'permutationPValue', label: 'p-val' },
+                        { key: 'splitHalfStability', label: 'Estab.' },
                         { key: 'probability', label: trainingResult ? 'P(Red)' : 'Frec.' },
                       ].map((col) => (
                         <th
@@ -1084,6 +1300,17 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                             {row.spectralSnr.toFixed(2)}x
                           </td>
                           <td className="px-2 py-1.5 text-slate-400">{row.permutationPValue.toFixed(2)}</td>
+                          <td
+                            className={`px-2 py-1.5 ${
+                              row.splitHalfStability >= 0.72
+                                ? 'text-emerald-400'
+                                : row.splitHalfStability < 0.45
+                                ? 'text-rose-400'
+                                : 'text-slate-300'
+                            }`}
+                          >
+                            {(row.splitHalfStability * 100).toFixed(0)}%
+                          </td>
                           <td className="px-2 py-1.5 text-cyan-300 font-semibold">
                             {(displayProb * 100).toFixed(2)}%
                           </td>
@@ -1109,8 +1336,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                     </h3>
                     {inspectedDiag && (
                       <p className="text-[11px] font-mono text-slate-400">
-                        Ciclo est. {inspectedDiag.estimatedPeriod.toFixed(2)} · Teórico azar{' '}
-                        {diagnostics.theoreticalMeanGap.toFixed(2)}
+                        Ciclo est. {inspectedDiag.estimatedPeriod.toFixed(2)} · 1ªM:{inspectedDiag.half1Period.toFixed(1)} / 2ªM:{inspectedDiag.half2Period.toFixed(1)} · Estab. {(inspectedDiag.splitHalfStability * 100).toFixed(0)}%
                       </p>
                     )}
                   </div>
@@ -1567,7 +1793,92 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
             })()}
           </div>
 
-          {/* Row 5: Candidate Winning Combinations (Neural-Cycle Selection) */}
+          {/* Row 5: Walk-Forward Out-of-Sample Ticket Backtest (20% Unseen Draws) */}
+          {trainingResult?.oosTicketBacktest && (() => {
+            const bt = trainingResult.oosTicketBacktest;
+            const avgDiff = bt.avgHitsPerDraw - bt.theoreticalAvgHits;
+            return (
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-cyan-400" />
+                    <div>
+                      <h3 className="text-xs uppercase tracking-wider font-mono text-slate-200 font-semibold">
+                        Backtest Walk-Forward de Boletos (20% Validación OOS · {bt.drawsTested} sorteos)
+                      </h3>
+                      <p className="text-[11px] text-slate-400">
+                        Simula el Boleto #1 causal y la captura Top-10 sorteo a sorteo sobre futuro estrictamente no visto vs. probabilidad Hipergeométrica pura.
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-300">
+                    Máx aciertos en un sorteo: <strong className="text-emerald-400">{bt.maxHitsInDraw}</strong>
+                    {bt.bestDrawDate ? ` (${bt.bestDrawDate})` : ''}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 font-mono tabular-nums">
+                  <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                    <div className="text-[10px] uppercase text-slate-400">Aciertos Medios / Boleto</div>
+                    <div className="text-base font-bold text-slate-100 mt-0.5">
+                      {bt.avgHitsPerDraw.toFixed(3)}{' '}
+                      <span className={`text-xs ${avgDiff >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        ({avgDiff >= 0 ? '+' : ''}
+                        {avgDiff.toFixed(3)})
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400">Azar teórico: {bt.theoreticalAvgHits.toFixed(3)}</div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                    <div className="text-[10px] uppercase text-slate-400">Sorteos ≥ 1 Acierto</div>
+                    <div className="text-base font-bold text-cyan-300 mt-0.5">{bt.atLeast1HitPct.toFixed(1)}%</div>
+                    <div className="text-[11px] text-slate-400">
+                      Azar teórico: {bt.theoreticalAtLeast1HitPct.toFixed(1)}%
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                    <div className="text-[10px] uppercase text-slate-400">Sorteos ≥ 2 Aciertos</div>
+                    <div className="text-base font-bold text-slate-100 mt-0.5">{bt.atLeast2HitsPct.toFixed(1)}%</div>
+                    <div className="text-[11px] text-slate-400">
+                      Azar teórico: {bt.theoreticalAtLeast2HitsPct.toFixed(1)}%
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                    <div className="text-[10px] uppercase text-slate-400">Captura Top-10 Red</div>
+                    <div className="text-base font-bold text-emerald-400 mt-0.5">{bt.top10CapturePct.toFixed(1)}%</div>
+                    <div className="text-[11px] text-slate-400">Azar Top-10: {bt.theoreticalTop10Pct.toFixed(1)}%</div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 pt-1 font-mono tabular-nums text-[11px]">
+                  {bt.hitDistribution.map((bin) => {
+                    const edge = bin.pct - bin.theoreticalPct;
+                    return (
+                      <div key={bin.hits} className="bg-slate-900/60 border border-slate-800 rounded px-2.5 py-2">
+                        <div className="flex justify-between text-slate-300 font-semibold">
+                          <span>{bin.hits} ac.</span>
+                          <span className="text-slate-500">({bin.count})</span>
+                        </div>
+                        <div className="text-sm font-bold text-cyan-300 mt-0.5">{bin.pct.toFixed(1)}%</div>
+                        <div className="text-[10px] text-slate-400">
+                          Azar {bin.theoreticalPct.toFixed(1)}%{' '}
+                          <span className={edge >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                            ({edge >= 0 ? '+' : ''}
+                            {edge.toFixed(1)})
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Row 6: Candidate Winning Combinations (Neural-Cycle Selection + Multi-Pool Coupling) */}
           <div className="bg-slate-950 border border-slate-800 rounded-lg p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -1575,14 +1886,31 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                   Combinaciones Candidatas · Criterio Neural-Cíclico
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Combina probabilidad calibrada de CycleNet, madurez de fase (φ ≈ 1.0), menor nivel de ruido (SNR), atención mutua y cumplimiento del rango de suma.
+                  Integra probabilidad CycleNet, estabilidad temporal, madurez de fase (φ ≈ 1.0), SNR, lift histórico de pares, decenas y suma gaussiana.
                 </p>
               </div>
-              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                {config.applyStructuralFilters
-                  ? `Rango activo [${diagnostics.sumDistribution.rangeMin}–${diagnostics.sumDistribution.rangeMax}] + Paridad`
-                  : 'Selección Neural Pura (sin filtro de suma)'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {trainingResult && secondaryPool && (
+                  <button
+                    type="button"
+                    disabled={isCouplingSecondary}
+                    onClick={handleCoupleSecondaryPool}
+                    className="px-2.5 py-1 rounded border border-amber-600/70 bg-amber-950/40 hover:bg-amber-900/50 text-amber-300 text-[11px] font-mono flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    {isCouplingSecondary
+                      ? `Acoplando ${secondaryPool.pool_id}...`
+                      : trainingResult.coupledSecondaryPool
+                      ? `Recalcular ${secondaryPool.pool_id}`
+                      : `Acoplar ${secondaryPool.pool_id} (${secondaryPool.numbers_drawn}/${secondaryPool.maximum - secondaryPool.minimum + 1})`}
+                  </button>
+                )}
+                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  {config.applyStructuralFilters
+                    ? `Rango [${diagnostics.sumDistribution.rangeMin}–${diagnostics.sumDistribution.rangeMax}] · ≤${config.maxConsecutives || '∞'} consec.`
+                    : 'Selección Neural Pura (sin filtro de suma)'}
+                </span>
+              </div>
             </div>
 
             {!trainingResult ? (
@@ -1591,76 +1919,105 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {effectiveCandidateCombos.map((combo) => (
-                  <div
-                    key={combo.rank}
-                    className={`border rounded-lg p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
-                      combo.rank === 1
-                        ? 'bg-slate-900/90 border-cyan-600/70'
-                        : 'bg-slate-900/50 border-slate-800'
-                    }`}
-                  >
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-xs font-mono font-bold text-cyan-400 w-7">
-                          #{combo.rank}
-                        </span>
-                        <div className="flex flex-wrap gap-1.5">
-                          {combo.numbers.map((n) => (
-                            <LottoBall key={n} number={n} kind={activePool.kind} size="md" />
+                {effectiveCandidateCombos.map((combo) => {
+                  const coupledSec = trainingResult.coupledSecondaryPool;
+                  return (
+                    <div
+                      key={combo.rank}
+                      className={`border rounded-lg p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                        combo.rank === 1
+                          ? 'bg-slate-900/90 border-cyan-600/70'
+                          : 'bg-slate-900/50 border-slate-800'
+                      }`}
+                    >
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-mono font-bold text-cyan-400 w-7">
+                            #{combo.rank}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {combo.numbers.map((n) => (
+                              <LottoBall key={n} number={n} kind={activePool.kind} size="md" />
+                            ))}
+                            {coupledSec && coupledSec.numbers.length > 0 && (
+                              <>
+                                <span className="text-xs font-mono text-amber-400 px-1">+</span>
+                                {coupledSec.numbers.map((bn) => (
+                                  <LottoBall
+                                    key={`sec_${bn}`}
+                                    number={bn}
+                                    kind={coupledSec.poolKind}
+                                    size="md"
+                                  />
+                                ))}
+                              </>
+                            )}
+                          </div>
+                          <span
+                            className={`text-[11px] font-mono tabular-nums ml-1 ${
+                              combo.inSumRange ? 'text-emerald-400' : 'text-amber-400'
+                            }`}
+                          >
+                            {combo.inSumRange
+                              ? `● Suma en rango (${combo.sum})`
+                              : `▲ Fuera de rango (${combo.sum})`}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-slate-400 pl-9">
+                          {combo.reasons.map((r, rIdx) => (
+                            <span key={rIdx}>· {r}</span>
                           ))}
                         </div>
-                        <span
-                          className={`text-[11px] font-mono tabular-nums ml-1 ${
-                            combo.inSumRange ? 'text-emerald-400' : 'text-amber-400'
-                          }`}
-                        >
-                          {combo.inSumRange
-                            ? `● Suma en rango (${combo.sum})`
-                            : `▲ Fuera de rango (${combo.sum})`}
-                        </span>
                       </div>
-                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-slate-400 pl-9">
-                        {combo.reasons.map((r, rIdx) => (
-                          <span key={rIdx}>· {r}</span>
-                        ))}
-                      </div>
-                    </div>
 
-                    <div className="flex items-center gap-4 pl-9 md:pl-0 shrink-0 font-mono tabular-nums text-xs">
-                      <div className="text-right">
-                        <div className="text-[10px] uppercase text-slate-500">Paridad / Suma</div>
-                        <div className="text-slate-200">
-                          {combo.parity} · {combo.sum} (Z={combo.sumZScore >= 0 ? '+' : ''}
-                          {combo.sumZScore.toFixed(2)})
+                      <div className="flex items-center gap-4 pl-9 md:pl-0 shrink-0 font-mono tabular-nums text-xs">
+                        <div className="text-right">
+                          <div className="text-[10px] uppercase text-slate-500">Lift / Decenas</div>
+                          <div className="text-slate-200">
+                            {combo.meanPairLift.toFixed(2)}x · {combo.decadesCovered} dec
+                          </div>
                         </div>
-                      </div>
-                      <div className="text-right">
-                        <div className="text-[10px] uppercase text-slate-500">P Media / Fase</div>
-                        <div className="text-cyan-300">
-                          {(combo.meanProb * 100).toFixed(2)}% · {(combo.meanPhase * 100).toFixed(0)}%
+                        <div className="text-right">
+                          <div className="text-[10px] uppercase text-slate-500">Paridad / Suma</div>
+                          <div className="text-slate-200">
+                            {combo.parity} · {combo.sum} (Z={combo.sumZScore >= 0 ? '+' : ''}
+                            {combo.sumZScore.toFixed(2)})
+                          </div>
                         </div>
+                        <div className="text-right">
+                          <div className="text-[10px] uppercase text-slate-500">P Media / Fase</div>
+                          <div className="text-cyan-300">
+                            {(combo.meanProb * 100).toFixed(2)}% · {(combo.meanPhase * 100).toFixed(0)}%
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyCombo(
+                              combo.rank,
+                              combo.numbers,
+                              coupledSec?.numbers,
+                              coupledSec?.poolId
+                            )
+                          }
+                          className="px-2.5 py-1.5 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        >
+                          {copiedComboRank === combo.rank ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              Copiado
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              Copiar
+                            </>
+                          )}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyCombo(combo.rank, combo.numbers)}
-                        className="px-2.5 py-1.5 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                      >
-                        {copiedComboRank === combo.rank ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            Copiado
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            Copiar
-                          </>
-                        )}
-                      </button>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

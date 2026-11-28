@@ -29,6 +29,9 @@ import {
   getModelEvaluations,
   executeFullPipelineForPool,
 } from '../../services/lottoEngine';
+import { TabPdfButton } from '../Reports/TabReportsPanel';
+import { buildChartsTabReport } from '../../services/tabReportService';
+import { downloadSingleTabPdf } from '../../services/pdfReportGenerator';
 import {
   BarChart3,
   TrendingDown,
@@ -218,7 +221,22 @@ export const ChartsTab: React.FC<ChartsTabProps> = ({
             </select>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <TabPdfButton
+              label="PDF Gráficas (Top 5)"
+              disabled={!currentRuleset}
+              onGenerate={() => {
+                const activeLottery = lotteries.find((l) => l.lottery_id === selectedLotteryId);
+                if (!activeLottery || !currentRuleset) return;
+                const draws = LottoStorage.getDraws(selectedLotteryId);
+                const rep = buildChartsTabReport({
+                  lottery: activeLottery,
+                  draws,
+                  ruleset: currentRuleset,
+                });
+                downloadSingleTabPdf(rep);
+              }}
+            />
             <button
               type="button"
               onClick={() => setAllCardsCollapsed(true)}

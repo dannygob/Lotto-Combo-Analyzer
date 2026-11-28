@@ -4,6 +4,9 @@ import { SupportedLocale, translations } from '../../i18n/translations';
 import { LottoStorage } from '../../services/storage';
 import { syncEuromillonesLive, getLastEuromillonesSyncInfo } from '../../services/syncService';
 import { LottoBall } from '../LottoBall';
+import { TabPdfButton } from '../Reports/TabReportsPanel';
+import { buildHistoryTabReport } from '../../services/tabReportService';
+import { downloadSingleTabPdf } from '../../services/pdfReportGenerator';
 import {
   Search,
   ChevronLeft,
@@ -214,6 +217,28 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
               <Download className="w-3.5 h-3.5" />
               <span>{t.exportCsv}</span>
             </button>
+
+            <TabPdfButton
+              label="PDF Historial (Top 5)"
+              disabled={draws.length === 0}
+              onGenerate={() => {
+                const activeLottery = lotteries.find((l) => l.lottery_id === selectedLotteryId);
+                if (!activeLottery) return;
+                const rules = LottoStorage.getRulesets(selectedLotteryId);
+                const activeRuleset = rules[0] || {
+                  lottery_id: selectedLotteryId,
+                  version: 'v1',
+                  effective_from: '2020-01-01',
+                  pools: [{ pool_id: 'main', kind: 'primary', minimum: 1, maximum: 50, numbers_drawn: 5, allow_replacement: false }],
+                };
+                const rep = buildHistoryTabReport({
+                  lottery: activeLottery,
+                  draws,
+                  ruleset: activeRuleset,
+                });
+                downloadSingleTabPdf(rep);
+              }}
+            />
           </div>
         </div>
 

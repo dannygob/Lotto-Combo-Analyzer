@@ -4,6 +4,9 @@ import { Lottery, Ruleset, EnsembleStrategy, CalibrationMethod } from '../../typ
 import { LottoStorage } from '../../services/storage';
 import { runWalkForwardBacktest } from '../../services/lottoEngine';
 import { LottoBall } from '../LottoBall';
+import { TabPdfButton } from '../Reports/TabReportsPanel';
+import { buildBacktestTabReport } from '../../services/tabReportService';
+import { downloadSingleTabPdf } from '../../services/pdfReportGenerator';
 import {
   Target,
   Award,
@@ -241,6 +244,25 @@ export function BacktestTab({
             >
               <RefreshCw className="w-4 h-4" />
             </button>
+
+            <TabPdfButton
+              label="PDF Backtest (Top 5)"
+              disabled={activeDraws.length === 0}
+              onGenerate={() => {
+                const activeLottery = lotteries.find((l) => l.lottery_id === selectedLotteryId);
+                if (!activeLottery) return;
+                const rep = buildBacktestTabReport({
+                  lottery: activeLottery,
+                  draws: activeDraws,
+                  ruleset: activeRuleset,
+                  backtestReport,
+                  windowSize,
+                  ensembleStrategy,
+                  calibrationMethod,
+                });
+                downloadSingleTabPdf(rep);
+              }}
+            />
           </div>
         </div>
       </div>

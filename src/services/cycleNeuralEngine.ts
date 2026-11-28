@@ -7,20 +7,23 @@ import type {
   CycleNetConfig,
   CycleNetEpochMetric,
   CycleNetOosTicketBacktest,
+  CycleNetPortfolioCoverage,
   CycleNetTrainingResult,
   CycleRegime,
   Draw,
   DrawSumDistributionBin,
   DrawSumDistributionStats,
+  ManualTicketAuditResult,
   Pool,
+  RegimeSegmentationInfo,
   SynchronizedNumberPair,
 } from '../types/lottery';
 import {
   getCachedTimeline,
   getCachedTrainedMlSuite,
-  peekCachedTrainedMlSuite,
   META_MODEL_ORDER,
   normalizeBallProbabilities,
+  peekCachedTrainedMlSuite,
   sigmoid,
   logit,
 } from './realMlModels';
@@ -36,19 +39,83 @@ export const DEFAULT_CYCLENET_CONFIG: CycleNetConfig = {
   noiseSnrThreshold: 1.65,
   sumSigmaBand: 1.5,
   maxConsecutives: 2,
+  maxTicketOverlap: 3,
+  portfolioSize: 5,
+  selectionMode: 'wheeling',
+  antiPopularityWeight: 0.35,
+  baggingSeeds: 3,
+  autoRegimeSegmentation: true,
   earlyStoppingPatience: 5,
   applyStructuralFilters: true,
 };
 
+const CYCLENET_LOCAL_STORAGE_KEY = 'cyclenet_sessions_v1';
+
 interface CycleNetSessionEntry {
   config: CycleNetConfig;
   result: CycleNetTrainingResult;
+  savedAt?: string;
 }
 
 const SESSION_CACHE = new Map<string, CycleNetSessionEntry>();
 
+function loadAllLocalCycleNetSessions(): Record<string, CycleNetSessionEntry> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(CYCLENET_LOCAL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, CycleNetSessionEntry>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistSessionCacheToLocalStorage(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const serializedObj: Record<string, CycleNetSessionEntry> = {};
+    const entries = Array.from(SESSION_CACHE.entries()).slice(-10);
+    for (const [k, v] of entries) {
+      serializedObj[k] = v;
+    }
+    localStorage.setItem(CYCLENET_LOCAL_STORAGE_KEY, JSON.stringify(serializedObj));
+  } catch {
+    // If quota exceeded, keep only the most recent 2 sessions without attentionMatrix bloat
+    try {
+      const compactEntries = Array.from(SESSION_CACHE.entries()).slice(-2);
+      const compactObj: Record<string, CycleNetSessionEntry> = {};
+      for (const [k, v] of compactEntries) {
+        compactObj[k] = v;
+      }
+      localStorage.setItem(CYCLENET_LOCAL_STORAGE_KEY, JSON.stringify(compactObj));
+    } catch {
+      // ignore unrecoverable storage quota errors
+    }
+  }
+}
+
 export function getCachedCycleNetSession(lotteryId: string, poolId: string): CycleNetSessionEntry | null {
-  return SESSION_CACHE.get(`${lotteryId}::${poolId}`) || null;
+  const key = `${lotteryId}::${poolId}`;
+  const inMem = SESSION_CACHE.get(key);
+  if (inMem) {
+    return {
+      config: { ...DEFAULT_CYCLENET_CONFIG, ...inMem.config },
+      result: inMem.result,
+      savedAt: inMem.savedAt,
+    };
+  }
+  const persisted = loadAllLocalCycleNetSessions()[key];
+  if (persisted && persisted.result && Array.isArray(persisted.result.ballPredictions)) {
+    const hydrated: CycleNetSessionEntry = {
+      config: { ...DEFAULT_CYCLENET_CONFIG, ...(persisted.config || {}) },
+      result: persisted.result,
+      savedAt: persisted.savedAt,
+    };
+    SESSION_CACHE.set(key, hydrated);
+    return hydrated;
+  }
+  return null;
 }
 
 export function setCachedCycleNetSession(
@@ -57,7 +124,27 @@ export function setCachedCycleNetSession(
   config: CycleNetConfig,
   result: CycleNetTrainingResult
 ): void {
-  SESSION_CACHE.set(`${lotteryId}::${poolId}`, { config, result });
+  const key = `${lotteryId}::${poolId}`;
+  SESSION_CACHE.set(key, {
+    config: { ...DEFAULT_CYCLENET_CONFIG, ...config },
+    result,
+    savedAt: new Date().toISOString(),
+  });
+  persistSessionCacheToLocalStorage();
+}
+
+export function clearCachedCycleNetSession(lotteryId: string, poolId: string): void {
+  const key = `${lotteryId}::${poolId}`;
+  SESSION_CACHE.delete(key);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const all = loadAllLocalCycleNetSessions();
+      delete all[key];
+      localStorage.setItem(CYCLENET_LOCAL_STORAGE_KEY, JSON.stringify(all));
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function nChooseK(n: number, k: number): number {
@@ -66,6 +153,13 @@ function nChooseK(n: number, k: number): number {
   let res = 1;
   for (let i = 1; i <= k; i++) res = (res * (n - (k - i))) / i;
   return res;
+}
+
+function popcount32(x: number): number {
+  let v = x >>> 0;
+  v = v - ((v >>> 1) & 0x55555555);
+  v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+  return (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
 }
 
 function createRng(seed: number): () => number {
@@ -87,11 +181,86 @@ function normalizeDateKey(raw: string): string {
   return s;
 }
 
+function detectActiveRegimeStart(validDraws: Draw[], pool: Pool): { startIdx: number; reason: string } {
+  const total = validDraws.length;
+  if (total < 60) {
+    return {
+      startIdx: 0,
+      reason: `Historial compacto (${total} sorteos)`,
+    };
+  }
+
+  const minNum = pool.minimum;
+  const maxNum = pool.maximum;
+  const D = Math.max(1, maxNum - minNum + 1);
+  const K = Math.max(1, pool.numbers_drawn);
+  const p0 = Math.min(0.95, Math.max(0.01, K / D));
+
+  let startIdx = 0;
+  let reason = `Régimen homogéneo (${total} sorteos · ${K}/${D})`;
+
+  // 1) Detect sustained draw-size changes from older rulesets
+  for (let i = total - 1; i >= 0; i--) {
+    const rawNums = (validDraws[i].pool_numbers?.[pool.pool_id] || []).filter(
+      (n) => n >= minNum && n <= maxNum
+    );
+    if (rawNums.length !== K && total - i >= 20) {
+      startIdx = i + 1;
+      reason = `Cambio de nº bolas extraídas hacia K=${K}`;
+      break;
+    }
+  }
+
+  // 2) Detect domain expansion (e.g. Euromillones stars 1..9 -> 1..11 -> 1..12)
+  const remaining = total - startIdx;
+  if (remaining >= 80 && D >= 6) {
+    const firstIdx = new Int32Array(D).fill(-1);
+    const hits = new Int32Array(D);
+    for (let t = startIdx; t < total; t++) {
+      const nums = validDraws[t].pool_numbers?.[pool.pool_id] || [];
+      for (let i = 0; i < nums.length; i++) {
+        const b = nums[i] - minNum;
+        if (b >= 0 && b < D) {
+          if (firstIdx[b] === -1) firstIdx[b] = t - startIdx;
+          hits[b]++;
+        }
+      }
+    }
+
+    let bestExpansionRel = 0;
+    let expandedBall = -1;
+    for (let b = 0; b < D; b++) {
+      const rel = firstIdx[b];
+      if (rel >= 40) {
+        // Bonferroni-adjusted tail probability under stationary Geo(p0): D * (1 - p0)^rel
+        const tailProb = D * Math.pow(1 - p0, rel);
+        const postLen = remaining - rel;
+        const postRate = postLen > 0 ? hits[b] / postLen : 0;
+        if (tailProb < 1e-4 && postLen >= 40 && hits[b] >= 5 && postRate >= 0.4 * p0) {
+          if (rel > bestExpansionRel) {
+            bestExpansionRel = rel;
+            expandedBall = minNum + b;
+          }
+        }
+      }
+    }
+
+    if (bestExpansionRel > 0) {
+      startIdx += bestExpansionRel;
+      const dt = validDraws[startIdx]?.draw_date || '';
+      reason = `Ampliación de bombo detectada (bola ${expandedBall} activa desde ${dt})`;
+    }
+  }
+
+  return { startIdx, reason };
+}
+
 export function getSortedPoolDraws(
   draws: Draw[],
   pool: Pool,
-  lookbackDraws: number = 0
-): { sortedDraws: Draw[]; numbersByDraw: number[][] } {
+  lookbackDraws: number = 0,
+  autoRegimeSegmentation: boolean = true
+): { sortedDraws: Draw[]; numbersByDraw: number[][]; regimeInfo: RegimeSegmentationInfo } {
   const valid = draws
     .filter((d) => {
       const nums = d.pool_numbers?.[pool.pool_id];
@@ -105,11 +274,29 @@ export function getSortedPoolDraws(
       return String(a.draw_id).localeCompare(String(b.draw_id));
     });
 
-  const sliced = lookbackDraws > 0 && valid.length > lookbackDraws ? valid.slice(-lookbackDraws) : valid;
+  const regime = autoRegimeSegmentation
+    ? detectActiveRegimeStart(valid, pool)
+    : { startIdx: 0, reason: `Segmentación desactivada (${valid.length} sorteos)` };
+
+  const regimeSliced = regime.startIdx > 0 ? valid.slice(regime.startIdx) : valid;
+  const sliced =
+    lookbackDraws > 0 && regimeSliced.length > lookbackDraws
+      ? regimeSliced.slice(-lookbackDraws)
+      : regimeSliced;
   const numbersByDraw = sliced.map((d) =>
     (d.pool_numbers[pool.pool_id] || []).filter((n) => n >= pool.minimum && n <= pool.maximum)
   );
-  return { sortedDraws: sliced, numbersByDraw };
+
+  const regimeInfo: RegimeSegmentationInfo = {
+    applied: autoRegimeSegmentation && regime.startIdx > 0,
+    totalRawDraws: valid.length,
+    activeDraws: sliced.length,
+    trimmedDraws: regime.startIdx,
+    regimeStartDate: sliced[0]?.draw_date || null,
+    reason: regime.reason,
+  };
+
+  return { sortedDraws: sliced, numbersByDraw, regimeInfo };
 }
 
 interface GapBucketDef {
@@ -270,9 +457,15 @@ export function computeCycleNoiseDiagnostics(
   pool: Pool,
   lookbackDraws: number = 0,
   noiseSnrThreshold: number = 1.65,
-  sumSigmaBand: number = 1.5
+  sumSigmaBand: number = 1.5,
+  autoRegimeSegmentation: boolean = true
 ): CycleAnalysisSnapshot {
-  const { numbersByDraw } = getSortedPoolDraws(draws, pool, lookbackDraws);
+  const { numbersByDraw, regimeInfo } = getSortedPoolDraws(
+    draws,
+    pool,
+    lookbackDraws,
+    autoRegimeSegmentation
+  );
   const T = numbersByDraw.length;
   const minNum = pool.minimum;
   const maxNum = pool.maximum;
@@ -326,7 +519,7 @@ export function computeCycleNoiseDiagnostics(
   geoEntropy = Math.max(1e-6, geoEntropy);
 
   const rng = createRng(20261115 + D * 31 + T);
-  const numPermutations = T >= 30 ? 32 : 12;
+  const numPermutations = T >= 30 ? 96 : 24;
   const ballDiagnostics: BallCycleDiagnostic[] = [];
   const bucketProbsMatrix: number[][] = [];
   const phaseWaveMatrix: Float64Array[] = [];
@@ -490,13 +683,6 @@ export function computeCycleNoiseDiagnostics(
     }
     phaseWaveMatrix.push(wave);
 
-    let regime: CycleRegime = 'noise';
-    if ((spectralSnr >= noiseSnrThreshold && permutationPValue <= 0.12) || (cvRatio <= 0.82 && gaps.length >= 12)) {
-      regime = 'signal';
-    } else if (spectralSnr >= 1.2 || cvRatio <= 0.9 || cvRatio >= 1.15) {
-      regime = 'mixed';
-    }
-
     ballDiagnostics.push({
       number: minNum + b,
       hitsCount,
@@ -515,12 +701,47 @@ export function computeCycleNoiseDiagnostics(
       gapEntropyRatio,
       spectralSnr,
       permutationPValue,
+      fdrQValue: permutationPValue,
       half1Period,
       half2Period,
       splitHalfStability,
-      regime,
+      regime: 'noise',
       histogramComparison,
     });
+  }
+
+  // Exact Benjamini-Hochberg FDR q-value correction across all D balls
+  const bhOrder = ballDiagnostics
+    .map((d, idx) => ({ idx, p: d.permutationPValue }))
+    .sort((a, b) => a.p - b.p);
+  const qValues = new Array<number>(D).fill(1);
+  let runningMinQ = 1;
+  for (let rankIdx = D - 1; rankIdx >= 0; rankIdx--) {
+    const rank = rankIdx + 1;
+    const rawQ = Math.min(1, (bhOrder[rankIdx].p * D) / rank);
+    runningMinQ = Math.min(runningMinQ, rawQ);
+    qValues[bhOrder[rankIdx].idx] = runningMinQ;
+  }
+
+  for (let b = 0; b < D; b++) {
+    const diag = ballDiagnostics[b];
+    const qVal = qValues[b];
+    diag.fdrQValue = qVal;
+    let regime: CycleRegime = 'noise';
+    if (
+      (diag.spectralSnr >= noiseSnrThreshold && qVal <= 0.15) ||
+      (diag.cvRatio <= 0.80 && diag.allGapsCount >= 16 && qVal <= 0.25)
+    ) {
+      regime = 'signal';
+    } else if (
+      diag.permutationPValue <= 0.12 ||
+      diag.spectralSnr >= 1.25 ||
+      diag.cvRatio <= 0.9 ||
+      diag.cvRatio >= 1.15
+    ) {
+      regime = 'mixed';
+    }
+    diag.regime = regime;
   }
 
   // Empirical smoothed Pair Lift Matrix (D x D)
@@ -636,10 +857,11 @@ export function computeCycleNoiseDiagnostics(
   const signalBallsCount = ballDiagnostics.filter((d) => d.regime === 'signal').length;
   const mixedBallsCount = ballDiagnostics.filter((d) => d.regime === 'mixed').length;
   const noiseBallsCount = ballDiagnostics.filter((d) => d.regime === 'noise').length;
+  const fdrSignificantCount = ballDiagnostics.filter((d) => d.fdrQValue <= 0.15).length;
 
   const repetitionIndex = offDiagCount > 0 ? Math.min(1, strongSyncPairs / offDiagCount) : 0;
   let globalRegime: CycleRegime = 'noise';
-  if (signalBallsCount >= Math.max(3, Math.round(D * 0.14)) && repetitionIndex >= 0.12) {
+  if (signalBallsCount >= Math.max(3, Math.round(D * 0.12)) && repetitionIndex >= 0.12) {
     globalRegime = 'signal';
   } else if (signalBallsCount >= 1 || mixedBallsCount >= Math.round(D * 0.28) || repetitionIndex >= 0.08) {
     globalRegime = 'mixed';
@@ -658,6 +880,7 @@ export function computeCycleNoiseDiagnostics(
     theoreticalRate: p0,
     theoreticalMeanGap,
     theoreticalCv,
+    regimeInfo,
     sumDistribution,
     pairLiftMatrix,
     ballDiagnostics,
@@ -671,6 +894,7 @@ export function computeCycleNoiseDiagnostics(
       signalBallsCount,
       mixedBallsCount,
       noiseBallsCount,
+      fdrSignificantCount,
       maxPair: pairs[0] || null,
       topPairs: pairs.slice(0, 12),
     },
@@ -827,8 +1051,8 @@ function buildCausalCycleTensors(
 }
 
 /**
- * Trains CycleNet end-to-end (Per-Number Cycle Encoder + Multi-Head Cross-Number Self-Attention + AdamW)
- * with strict causal walk-forward train/validation split and permutation/baseline audit.
+ * Trains CycleNet end-to-end with Multi-Seed Bagging, Historical Regime Segmentation,
+ * Causal Temperature Calibration, Zero-Leak Portfolio OOS Simulation, and Joint Wheeling Selection.
  */
 export async function trainCycleNeuralNetwork(
   draws: Draw[],
@@ -840,7 +1064,12 @@ export async function trainCycleNeuralNetwork(
   shouldCancel?: () => boolean
 ): Promise<CycleNetTrainingResult> {
   const tStart = performance.now();
-  const { sortedDraws, numbersByDraw } = getSortedPoolDraws(draws, pool, config.lookbackDraws);
+  const { sortedDraws, numbersByDraw, regimeInfo } = getSortedPoolDraws(
+    draws,
+    pool,
+    config.lookbackDraws,
+    config.autoRegimeSegmentation
+  );
   const T = numbersByDraw.length;
   const minNum = pool.minimum;
   const maxNum = pool.maximum;
@@ -855,8 +1084,9 @@ export async function trainCycleNeuralNetwork(
   while (H % M !== 0 && M > 1) M--;
   const dk = H / M;
   const epochs = Math.max(6, Math.min(60, Math.round(config.epochs)));
+  const numSeeds = Math.max(1, Math.min(3, Math.round(config.baggingSeeds || 1)));
 
-  const { featureDim: F, sampleX, sampleY, nextDrawX } = buildCausalCycleTensors(
+  const { featureDim: F, sampleDrawIndices, sampleX, sampleY, nextDrawX } = buildCausalCycleTensors(
     numbersByDraw,
     minNum,
     D,
@@ -864,22 +1094,39 @@ export async function trainCycleNeuralNetwork(
     gapSeqLen
   );
 
-  // Strict chronological 80% Train / 20% Walk-Forward OOS Validation
+  // Strict chronological 3-way split:
+  // [0..trainCount) = Train
+  // [trainCount..calEnd) = Validation & Thermal Calibration / Early Stopping
+  // [calEnd..totalSamples) = Strictly untouched OOS Test & Walk-Forward Backtest
   const totalSamples = sampleX.length;
-  const valCount = Math.max(6, Math.min(Math.floor(totalSamples * 0.2), 180));
-  const trainCount = Math.max(10, totalSamples - valCount);
+  const totalHoldout = Math.max(8, Math.min(Math.floor(totalSamples * 0.25), 240));
+  const calCount = totalHoldout >= 16 ? Math.max(4, Math.floor(totalHoldout * 0.28)) : 0;
+  const valCount = totalHoldout - calCount;
+  const trainCount = Math.max(10, totalSamples - totalHoldout);
+  const calEnd = trainCount + calCount;
+  const evalEarlyStopStart = calCount > 0 ? trainCount : Math.max(0, trainCount - 12);
+  const evalEarlyStopEnd = calCount > 0 ? calEnd : trainCount;
   const maxTrainWindow = 280;
   const trainStart = Math.max(0, trainCount - maxTrainWindow);
   const effectiveTrainCount = trainCount - trainStart;
 
-  const rng = createRng(1337 + D * 17 + H * 13 + epochs);
-  const randNormal = (std: number) => {
-    const u1 = Math.max(1e-7, rng());
-    const u2 = rng();
-    return std * Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  };
+  // Uniform baseline metrics on exact strictly unseen OOS test slice [calEnd .. totalSamples)
+  let uniformLossSum = 0;
+  let uniformBrierSum = 0;
+  let uniformTotal = 0;
+  for (let idx = calEnd; idx < totalSamples; idx++) {
+    const y = sampleY[idx];
+    for (let b = 0; b < D; b++) {
+      uniformLossSum += bceLoss(p0, y[b]);
+      uniformBrierSum += (p0 - y[b]) * (p0 - y[b]);
+      uniformTotal++;
+    }
+  }
+  const uniformBaselineLogLoss = uniformTotal > 0 ? uniformLossSum / uniformTotal : bceLoss(p0, p0);
+  const uniformBaselineBrier = uniformTotal > 0 ? uniformBrierSum / uniformTotal : p0 * (1 - p0);
+  const uniformBaselineTopKAccuracy = p0;
 
-  // Parameter arrays
+  // Parameter & scratch buffers reused across bagging seeds
   const E = new Float64Array(D * H);
   const W1 = new Float64Array(H * F);
   const b1 = new Float64Array(H);
@@ -896,25 +1143,12 @@ export async function trainCycleNeuralNetwork(
   const wOut = new Float64Array(H);
   const bOut = new Float64Array(1);
 
-  const initArr = (arr: Float64Array, std: number) => {
-    for (let i = 0; i < arr.length; i++) arr[i] = randNormal(std);
-  };
-  initArr(E, 0.06);
-  initArr(W1, Math.sqrt(2 / (F + H)) * 0.6);
-  initArr(W2, Math.sqrt(2 / (2 * H)) * 0.4);
-  initArr(WQ, Math.sqrt(1 / H) * 0.45);
-  initArr(WK, Math.sqrt(1 / H) * 0.45);
-  initArr(WV, Math.sqrt(1 / H) * 0.35);
-  initArr(WO, Math.sqrt(1 / H) * 0.25);
-  initArr(wOut, Math.sqrt(1 / H) * 0.25);
-
   const params = [E, W1, b1, W2, b2, WQ, bQ, WK, bK, WV, bV, WO, bO, wOut, bOut];
   const grads = params.map((p) => new Float64Array(p.length));
   const adamM = params.map((p) => new Float64Array(p.length));
   const adamV = params.map((p) => new Float64Array(p.length));
   const paramCount = params.reduce((s, p) => s + p.length, 0);
 
-  // Preallocated scratch buffers (zero allocation inside training loops)
   const uBuf = new Float64Array(D * H);
   const hEncBuf = new Float64Array(D * H);
   const qBuf = new Float64Array(D * H);
@@ -1013,6 +1247,7 @@ export async function trainCycleNeuralNetwork(
       }
     }
 
+    let probSum = 0;
     for (let b = 0; b < D; b++) {
       const hOff = b * H;
       let zLogit = baseLogit + bOut[0];
@@ -1026,14 +1261,24 @@ export async function trainCycleNeuralNetwork(
         zBuf[hOff + h] = zh;
         zLogit += wOut[h] * zh;
       }
-      probsBuf[b] = sigmoid(zLogit);
+      const pb = sigmoid(zLogit);
+      probsBuf[b] = pb;
+      probSum += pb;
     }
+    return probSum;
   };
 
-  const backwardDraw = (x: Float64Array, y: Float64Array, invBatch: number) => {
+  const smoothEps = 0.04;
+  const sumPenaltyLambda = 0.06;
+
+  const backwardDraw = (x: Float64Array, y: Float64Array, probSum: number, invBatch: number) => {
     const invD = invBatch / D;
+    const sumDiff = probSum - K;
     for (let b = 0; b < D; b++) {
-      const dLogit = (probsBuf[b] - y[b]) * invD;
+      const ySmooth = y[b] * (1 - smoothEps) + p0 * smoothEps;
+      const pb = probsBuf[b];
+      const sumReg = sumPenaltyLambda * sumDiff * pb * (1 - pb);
+      const dLogit = (pb - ySmooth + sumReg) * invD;
       gbOut[0] += dLogit;
       const hOff = b * H;
       for (let h = 0; h < H; h++) {
@@ -1153,212 +1398,332 @@ export async function trainCycleNeuralNetwork(
     }
   };
 
-  let adamStep = 0;
-  const beta1 = 0.9;
-  const beta2 = 0.999;
-  const eps = 1e-8;
-  const applyAdamW = (lr: number) => {
-    adamStep++;
-    const b1Corr = 1 - Math.pow(beta1, adamStep);
-    const b2Corr = 1 - Math.pow(beta2, adamStep);
-
-    let normSq = 0;
-    for (let pIdx = 0; pIdx < grads.length; pIdx++) {
-      const g = grads[pIdx];
-      for (let i = 0; i < g.length; i++) normSq += g[i] * g[i];
-    }
-    const norm = Math.sqrt(normSq);
-    const clipScale = norm > 3.0 ? 3.0 / norm : 1.0;
-
-    for (let pIdx = 0; pIdx < params.length; pIdx++) {
-      const p = params[pIdx];
-      const g = grads[pIdx];
-      const m = adamM[pIdx];
-      const v = adamV[pIdx];
-      const isBias = p === b1 || p === b2 || p === bQ || p === bK || p === bV || p === bO || p === bOut;
-      const wd = isBias ? 0 : config.l2Decay;
-
-      for (let i = 0; i < p.length; i++) {
-        const gi = g[i] * clipScale;
-        m[i] = beta1 * m[i] + (1 - beta1) * gi;
-        v[i] = beta2 * v[i] + (1 - beta2) * gi * gi;
-        const mHat = m[i] / b1Corr;
-        const vHat = v[i] / b2Corr;
-        p[i] -= lr * (mHat / (Math.sqrt(vHat) + eps) + wd * p[i]);
-        g[i] = 0;
-      }
-    }
-  };
-
-  const evaluateSlice = (startIdx: number, endIdx: number) => {
+  const evaluateRawLogLossOnSlice = (startIdx: number, endIdx: number, temperature: number = 1.0) => {
     let lossSum = 0;
-    let brierSum = 0;
-    let topKHits = 0;
     let totalLabels = 0;
-    const nDraws = Math.max(1, endIdx - startIdx);
-
     for (let idx = startIdx; idx < endIdx; idx++) {
       forwardDraw(sampleX[idx]);
       const y = sampleY[idx];
-      const pairs: { idx: number; p: number }[] = [];
       for (let b = 0; b < D; b++) {
-        const pb = probsBuf[b];
-        const yb = y[b];
-        lossSum += bceLoss(pb, yb);
-        brierSum += (pb - yb) * (pb - yb);
-        pairs.push({ idx: b, p: pb });
+        const rawP = probsBuf[b];
+        const pb = temperature === 1.0 ? rawP : sigmoid(baseLogit + (logit(rawP) - baseLogit) / temperature);
+        lossSum += bceLoss(pb, y[b]);
+        totalLabels++;
       }
-      pairs.sort((a, b) => b.p - a.p);
-      for (let r = 0; r < K && r < pairs.length; r++) {
-        if (y[pairs[r].idx] === 1) topKHits++;
-      }
-      totalLabels += D;
     }
-
-    return {
-      logLoss: lossSum / Math.max(1, totalLabels),
-      brier: brierSum / Math.max(1, totalLabels),
-      topKAccuracy: topKHits / (nDraws * K),
-    };
+    return lossSum / Math.max(1, totalLabels);
   };
 
-  // Uniform baseline metrics on exact validation slice
-  let uniformLossSum = 0;
-  let uniformBrierSum = 0;
-  let uniformTotal = 0;
-  for (let idx = trainCount; idx < totalSamples; idx++) {
-    const y = sampleY[idx];
-    for (let b = 0; b < D; b++) {
-      uniformLossSum += bceLoss(p0, y[b]);
-      uniformBrierSum += (p0 - y[b]) * (p0 - y[b]);
-      uniformTotal++;
-    }
-  }
-  const uniformBaselineLogLoss = uniformTotal > 0 ? uniformLossSum / uniformTotal : bceLoss(p0, p0);
-  const uniformBaselineBrier = uniformTotal > 0 ? uniformBrierSum / uniformTotal : p0 * (1 - p0);
-  const uniformBaselineTopKAccuracy = p0;
-
-  // Training indices shuffled deterministically per epoch in mini-batches
+  const oosCount = Math.max(0, totalSamples - calEnd);
+  const baggedOosProbs: Float64Array[] = Array.from({ length: oosCount }, () => new Float64Array(D));
+  const baggedNextProbs = new Float64Array(D);
+  const baggedNextLogits = new Float64Array(D);
+  const baggedAttention: number[][] = Array.from({ length: D }, () => new Array<number>(D).fill(0));
+  const epochHistory: CycleNetEpochMetric[] = [];
   const trainOrder = new Int32Array(effectiveTrainCount);
   for (let i = 0; i < effectiveTrainCount; i++) trainOrder[i] = trainStart + i;
   const batchSize = 12;
-  const epochHistory: CycleNetEpochMetric[] = [];
-
-  // Keep best validation weights + Early Stopping
-  let bestValLoss = Number.POSITIVE_INFINITY;
-  let bestEpoch = 0;
-  let epochsWithoutImprovement = 0;
-  let earlyStopped = false;
+  const jitterScratch = new Float64Array(D * F);
   const patience = config.earlyStoppingPatience > 0 ? config.earlyStoppingPatience : epochs + 1;
-  const bestSnapshot = params.map((p) => new Float64Array(p));
 
-  for (let epoch = 1; epoch <= epochs; epoch++) {
+  let tempSum = 0;
+  let bestEpochSum = 0;
+  let anyEarlyStopped = false;
+  let seedsCompleted = 0;
+
+  for (let seedIdx = 0; seedIdx < numSeeds; seedIdx++) {
     if (shouldCancel?.()) break;
 
-    // Fisher-Yates shuffle on trainOrder
-    for (let i = effectiveTrainCount - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      const tmp = trainOrder[i];
-      trainOrder[i] = trainOrder[j];
-      trainOrder[j] = tmp;
-    }
-
-    // Cosine LR decay
-    const cosineFactor = 0.5 * (1 + Math.cos((Math.PI * (epoch - 1)) / Math.max(1, epochs)));
-    const currentLr = config.learningRate * (0.15 + 0.85 * cosineFactor);
-
-    let epochTrainLoss = 0;
-    for (let start = 0; start < effectiveTrainCount; start += batchSize) {
-      const end = Math.min(effectiveTrainCount, start + batchSize);
-      const actualBatch = end - start;
-      const invBatch = 1 / actualBatch;
-
-      for (let bi = start; bi < end; bi++) {
-        const sIdx = trainOrder[bi];
-        forwardDraw(sampleX[sIdx]);
-        const y = sampleY[sIdx];
-        for (let b = 0; b < D; b++) {
-          epochTrainLoss += bceLoss(probsBuf[b], y[b]);
-        }
-        backwardDraw(sampleX[sIdx], y, invBatch);
-      }
-      applyAdamW(currentLr);
-    }
-
-    const trainLogLoss = epochTrainLoss / Math.max(1, effectiveTrainCount * D);
-    const valMetrics = evaluateSlice(trainCount, totalSamples);
-    if (valMetrics.logLoss < bestValLoss - 1e-5) {
-      bestValLoss = valMetrics.logLoss;
-      bestEpoch = epoch;
-      epochsWithoutImprovement = 0;
-      for (let i = 0; i < params.length; i++) bestSnapshot[i].set(params[i]);
-    } else {
-      epochsWithoutImprovement++;
-    }
-
-    const metric: CycleNetEpochMetric = {
-      epoch,
-      trainLogLoss,
-      valLogLoss: valMetrics.logLoss,
-      valBrier: valMetrics.brier,
-      uniformLogLoss: uniformBaselineLogLoss,
+    const rng = createRng(1337 + seedIdx * 997 + D * 17 + H * 13 + epochs);
+    const randNormal = (std: number) => {
+      const u1 = Math.max(1e-7, rng());
+      const u2 = rng();
+      return std * Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
     };
-    epochHistory.push(metric);
-    onEpochProgress?.(metric, epochs);
 
-    // Yield frame so React renders live convergence and cancel button stays responsive
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < params.length; i++) {
+      grads[i].fill(0);
+      adamM[i].fill(0);
+      adamV[i].fill(0);
+    }
+    const initArr = (arr: Float64Array, std: number) => {
+      for (let i = 0; i < arr.length; i++) arr[i] = randNormal(std);
+    };
+    initArr(E, 0.06);
+    initArr(W1, Math.sqrt(2 / (F + H)) * 0.6);
+    initArr(W2, Math.sqrt(2 / (2 * H)) * 0.4);
+    initArr(WQ, Math.sqrt(1 / H) * 0.45);
+    initArr(WK, Math.sqrt(1 / H) * 0.45);
+    initArr(WV, Math.sqrt(1 / H) * 0.35);
+    initArr(WO, Math.sqrt(1 / H) * 0.25);
+    initArr(wOut, Math.sqrt(1 / H) * 0.25);
+    b1.fill(0);
+    b2.fill(0);
+    bQ.fill(0);
+    bK.fill(0);
+    bV.fill(0);
+    bO.fill(0);
+    bOut.fill(0);
 
-    if (epoch >= 8 && epochsWithoutImprovement >= patience) {
-      earlyStopped = true;
-      break;
+    let adamStep = 0;
+    const beta1 = 0.9;
+    const beta2 = 0.999;
+    const eps = 1e-8;
+    const applyAdamW = (lr: number) => {
+      adamStep++;
+      const b1Corr = 1 - Math.pow(beta1, adamStep);
+      const b2Corr = 1 - Math.pow(beta2, adamStep);
+
+      let normSq = 0;
+      for (let pIdx = 0; pIdx < grads.length; pIdx++) {
+        const g = grads[pIdx];
+        for (let i = 0; i < g.length; i++) normSq += g[i] * g[i];
+      }
+      const norm = Math.sqrt(normSq);
+      const clipScale = norm > 3.0 ? 3.0 / norm : 1.0;
+
+      for (let pIdx = 0; pIdx < params.length; pIdx++) {
+        const p = params[pIdx];
+        const g = grads[pIdx];
+        const m = adamM[pIdx];
+        const v = adamV[pIdx];
+        const isBias = p === b1 || p === b2 || p === bQ || p === bK || p === bV || p === bO || p === bOut;
+        const wd = isBias ? 0 : config.l2Decay;
+
+        for (let i = 0; i < p.length; i++) {
+          const gi = g[i] * clipScale;
+          m[i] = beta1 * m[i] + (1 - beta1) * gi;
+          v[i] = beta2 * v[i] + (1 - beta2) * gi * gi;
+          const mHat = m[i] / b1Corr;
+          const vHat = v[i] / b2Corr;
+          p[i] -= lr * (mHat / (Math.sqrt(vHat) + eps) + wd * p[i]);
+          g[i] = 0;
+        }
+      }
+    };
+
+    let bestValLoss = Number.POSITIVE_INFINITY;
+    let bestEpoch = 0;
+    let epochsWithoutImprovement = 0;
+    let seedEarlyStopped = false;
+    const bestSnapshot = params.map((p) => new Float64Array(p));
+
+    for (let epoch = 1; epoch <= epochs; epoch++) {
+      if (shouldCancel?.()) break;
+
+      for (let i = effectiveTrainCount - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = trainOrder[i];
+        trainOrder[i] = trainOrder[j];
+        trainOrder[j] = tmp;
+      }
+
+      const warmupFactor = epoch <= 3 ? epoch / 3 : 1.0;
+      const cosineFactor =
+        0.5 * (1 + Math.cos((Math.PI * Math.max(0, epoch - 3)) / Math.max(1, epochs - 3)));
+      const currentLr = config.learningRate * warmupFactor * (0.12 + 0.88 * cosineFactor);
+
+      let epochTrainLoss = 0;
+      for (let start = 0; start < effectiveTrainCount; start += batchSize) {
+        const end = Math.min(effectiveTrainCount, start + batchSize);
+        const actualBatch = end - start;
+        const invBatch = 1 / actualBatch;
+
+        for (let bi = start; bi < end; bi++) {
+          const sIdx = trainOrder[bi];
+          const srcX = sampleX[sIdx];
+          for (let k = 0; k < srcX.length; k++) {
+            jitterScratch[k] = srcX[k] + (rng() - 0.5) * 0.04;
+          }
+          const probSum = forwardDraw(jitterScratch);
+          const y = sampleY[sIdx];
+          for (let b = 0; b < D; b++) {
+            epochTrainLoss += bceLoss(probsBuf[b], y[b]);
+          }
+          backwardDraw(jitterScratch, y, probSum, invBatch);
+        }
+        applyAdamW(currentLr);
+      }
+
+      const trainLogLoss = epochTrainLoss / Math.max(1, effectiveTrainCount * D);
+      const valLogLoss = evaluateRawLogLossOnSlice(evalEarlyStopStart, evalEarlyStopEnd, 1.0);
+      if (valLogLoss < bestValLoss - 1e-5) {
+        bestValLoss = valLogLoss;
+        bestEpoch = epoch;
+        epochsWithoutImprovement = 0;
+        for (let i = 0; i < params.length; i++) bestSnapshot[i].set(params[i]);
+      } else {
+        epochsWithoutImprovement++;
+      }
+
+      if (seedIdx === 0) {
+        let valBrierSum = 0;
+        let valTotal = 0;
+        for (let idx = evalEarlyStopStart; idx < evalEarlyStopEnd; idx++) {
+          forwardDraw(sampleX[idx]);
+          const y = sampleY[idx];
+          for (let b = 0; b < D; b++) {
+            const diff = probsBuf[b] - y[b];
+            valBrierSum += diff * diff;
+            valTotal++;
+          }
+        }
+        const metric: CycleNetEpochMetric = {
+          epoch,
+          trainLogLoss,
+          valLogLoss,
+          valBrier: valBrierSum / Math.max(1, valTotal),
+          uniformLogLoss: uniformBaselineLogLoss,
+        };
+        epochHistory.push(metric);
+        onEpochProgress?.(metric, epochs);
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      if (epoch >= 8 && epochsWithoutImprovement >= patience) {
+        seedEarlyStopped = true;
+        break;
+      }
+    }
+
+    for (let i = 0; i < params.length; i++) params[i].set(bestSnapshot[i]);
+
+    // Causal Temperature Scaling (T >= 1.0 shrinkage) solely on Val-Cal slice
+    let seedTemp = 1.0;
+    let bestCalLoss = Number.POSITIVE_INFINITY;
+    for (let tCand = 1.0; tCand <= 2.801; tCand += 0.15) {
+      const resCal = evaluateRawLogLossOnSlice(evalEarlyStopStart, evalEarlyStopEnd, tCand);
+      if (resCal < bestCalLoss) {
+        bestCalLoss = resCal;
+        seedTemp = parseFloat(tCand.toFixed(2));
+      }
+    }
+
+    tempSum += seedTemp;
+    bestEpochSum += bestEpoch || epochHistory.length;
+    if (seedEarlyStopped) anyEarlyStopped = true;
+    seedsCompleted++;
+
+    // Accumulate calibrated OOS predictions for bagging
+    for (let oi = 0; oi < oosCount; oi++) {
+      forwardDraw(sampleX[calEnd + oi]);
+      const dest = baggedOosProbs[oi];
+      for (let b = 0; b < D; b++) {
+        const calLogit = baseLogit + (logit(probsBuf[b]) - baseLogit) / seedTemp;
+        dest[b] += sigmoid(calLogit);
+      }
+    }
+
+    // Accumulate calibrated next-draw predictions and attention matrix
+    forwardDraw(nextDrawX);
+    for (let b = 0; b < D; b++) {
+      const calLogit = baseLogit + (logit(probsBuf[b]) - baseLogit) / seedTemp;
+      baggedNextProbs[b] += sigmoid(calLogit);
+      baggedNextLogits[b] += calLogit;
+    }
+    for (let m = 0; m < M; m++) {
+      const mOff = m * D * D;
+      for (let i = 0; i < D; i++) {
+        const rowOff = mOff + i * D;
+        for (let j = 0; j < D; j++) {
+          baggedAttention[i][j] += attnProbs[rowOff + j] / M;
+        }
+      }
     }
   }
 
-  // Restore best validation checkpoint
-  for (let i = 0; i < params.length; i++) params[i].set(bestSnapshot[i]);
-  const finalVal = evaluateSlice(trainCount, totalSamples);
+  const effectiveSeeds = Math.max(1, seedsCompleted);
+  const calibrationTemperature = parseFloat((tempSum / effectiveSeeds).toFixed(2));
+  const avgBestEpoch = Math.max(1, Math.round(bestEpochSum / effectiveSeeds));
 
-  // Walk-Forward OOS Ticket Simulation across the unseen 20% validation draws
+  for (let oi = 0; oi < oosCount; oi++) {
+    const row = baggedOosProbs[oi];
+    for (let b = 0; b < D; b++) row[b] /= effectiveSeeds;
+  }
+
+  // Evaluate bagged OOS Log-Loss, Brier, Top-K Accuracy, and 10-bin ECE on untouched [calEnd..totalSamples)
+  let oosLossSum = 0;
+  let oosBrierSum = 0;
+  let oosTopKHits = 0;
+  let oosTotalLabels = 0;
+  const eceBins = 10;
+  const binPredSum = new Float64Array(eceBins);
+  const binTrueSum = new Float64Array(eceBins);
+  const binCounts = new Int32Array(eceBins);
+  const maxProbBin = Math.min(0.95, Math.max(0.25, p0 * 2.5));
+
+  for (let oi = 0; oi < oosCount; oi++) {
+    const probs = baggedOosProbs[oi];
+    const y = sampleY[calEnd + oi];
+    const pairs: { idx: number; p: number }[] = [];
+    for (let b = 0; b < D; b++) {
+      const pb = probs[b];
+      const yb = y[b];
+      oosLossSum += bceLoss(pb, yb);
+      oosBrierSum += (pb - yb) * (pb - yb);
+      pairs.push({ idx: b, p: pb });
+
+      const binIdx = Math.min(eceBins - 1, Math.max(0, Math.floor((pb / maxProbBin) * eceBins)));
+      binPredSum[binIdx] += pb;
+      binTrueSum[binIdx] += yb;
+      binCounts[binIdx]++;
+    }
+    pairs.sort((a, b) => b.p - a.p);
+    for (let r = 0; r < K && r < pairs.length; r++) {
+      if (y[pairs[r].idx] === 1) oosTopKHits++;
+    }
+    oosTotalLabels += D;
+  }
+
+  let valEce = 0;
+  for (let bi = 0; bi < eceBins; bi++) {
+    if (binCounts[bi] > 0) {
+      const avgP = binPredSum[bi] / binCounts[bi];
+      const empAcc = binTrueSum[bi] / binCounts[bi];
+      valEce += (binCounts[bi] / Math.max(1, oosTotalLabels)) * Math.abs(avgP - empAcc);
+    }
+  }
+
+  const finalVal = {
+    logLoss: oosLossSum / Math.max(1, oosTotalLabels),
+    brier: oosBrierSum / Math.max(1, oosTotalLabels),
+    topKAccuracy: oosTopKHits / (Math.max(1, oosCount) * K),
+    ece: valEce,
+  };
+
+  // Zero-Leakage Causal Walk-Forward OOS Ticket + Portfolio Simulation on [calEnd .. totalSamples)
   const oosTicketBacktest = simulateOosTicketWalkForward(
     sortedDraws,
+    numbersByDraw,
+    sampleDrawIndices,
     sampleX,
     sampleY,
-    trainCount,
+    baggedOosProbs,
+    calEnd,
     totalSamples,
     minNum,
     D,
     K,
     gapSeqLen,
-    diagnosticsSnapshot,
-    config,
-    forwardDraw,
-    probsBuf
+    config
   );
 
-  // Forward pass on upcoming next draw to capture calibrated probabilities & Cross-Number Attention Matrix
-  forwardDraw(nextDrawX);
   const rawProbsRecord: Record<number, number> = {};
   const rawLogits: number[] = [];
   for (let b = 0; b < D; b++) {
-    rawProbsRecord[minNum + b] = probsBuf[b];
-    rawLogits.push(logit(probsBuf[b]));
+    rawProbsRecord[minNum + b] = baggedNextProbs[b] / effectiveSeeds;
+    rawLogits.push(baggedNextLogits[b] / effectiveSeeds);
   }
   const normalizedProbs = normalizeBallProbabilities(rawProbsRecord, minNum, maxNum, K);
 
-  // Average head attention matrix A[D x D] on the next-draw state
   const attentionMatrix: number[][] = Array.from({ length: D }, () => new Array<number>(D).fill(0));
-  for (let m = 0; m < M; m++) {
-    const mOff = m * D * D;
-    for (let i = 0; i < D; i++) {
-      const rowOff = mOff + i * D;
-      for (let j = 0; j < D; j++) {
-        attentionMatrix[i][j] += attnProbs[rowOff + j] / M;
-      }
+  for (let i = 0; i < D; i++) {
+    for (let j = 0; j < D; j++) {
+      attentionMatrix[i][j] = baggedAttention[i][j] / effectiveSeeds;
     }
   }
 
-  // Build per-ball predictions combining Neural probability, Phase Readiness, Low-Noise Weight, Attention Boost
   const diagByNum = new Map(diagnosticsSnapshot.ballDiagnostics.map((d) => [d.number, d]));
   const totalProbSum = Object.values(normalizedProbs).reduce((a, b) => a + b, 0) || K;
   const ballPredictions: CycleNetBallPrediction[] = [];
@@ -1368,13 +1733,11 @@ export async function trainCycleNeuralNetwork(
     const prob = normalizedProbs[num] ?? p0;
     const diag = diagByNum.get(num);
     const phase = diag?.phase ?? 1.0;
-    // Smooth Gaussian readiness around cycle completion (phase ~ 1.0), plus slight bonus if overdue
     const phaseScore = Math.exp(-Math.pow((phase - 1.05) / 0.45, 2));
     const snr = diag?.spectralSnr ?? 1.0;
     const cvRatio = diag?.cvRatio ?? 1.0;
     const lowNoiseWeight = Math.max(0.2, Math.min(2.0, 0.55 * snr + 0.45 * (1.15 / Math.max(0.5, cvRatio))));
 
-    // Attention boost: how strongly top other balls attend to ball i (excluding self)
     const partnerScores: { partner: number; weight: number }[] = [];
     let incomingAttn = 0;
     for (let j = 0; j < D; j++) {
@@ -1449,18 +1812,23 @@ export async function trainCycleNeuralNetwork(
   const meanSum = diagnosticsSnapshot.sumDistribution.meanSum;
   const stdSum = diagnosticsSnapshot.sumDistribution.stdSum;
 
-  const candidateCombos = selectCycleNetCombinations(
+  const portfolioPlan = selectCycleNetPortfolio(
     ballPredictions,
     diagByNum,
     attentionMatrix,
     diagnosticsSnapshot.pairLiftMatrix,
     minNum,
+    maxNum,
     K,
     meanSum,
     stdSum,
     config.sumSigmaBand,
     config.maxConsecutives,
-    config.applyStructuralFilters
+    config.maxTicketOverlap,
+    config.applyStructuralFilters,
+    config.portfolioSize,
+    config.selectionMode,
+    config.antiPopularityWeight
   );
 
   const noiseFloorRatio = uniformBaselineLogLoss > 0 ? finalVal.logLoss / uniformBaselineLogLoss : 1;
@@ -1485,8 +1853,12 @@ export async function trainCycleNeuralNetwork(
     valDraws: valCount,
     paramCount,
     fitTimeMs: Math.round(performance.now() - tStart),
-    bestEpoch: bestEpoch || epochHistory.length,
-    earlyStopped,
+    bestEpoch: avgBestEpoch,
+    earlyStopped: anyEarlyStopped,
+    baggingSeeds: effectiveSeeds,
+    regimeInfo,
+    calibrationTemperature,
+    valEce: finalVal.ece,
     epochHistory,
     finalValLogLoss: finalVal.logLoss,
     finalValBrier: finalVal.brier,
@@ -1499,109 +1871,220 @@ export async function trainCycleNeuralNetwork(
     noiseFloorRatio,
     attentionMatrix,
     ballPredictions,
-    candidateCombos,
+    candidateCombos: portfolioPlan.combos,
+    portfolioCoverage: portfolioPlan.coverage,
     oosTicketBacktest,
   };
 }
 
+/**
+ * Strictly Causal Zero-Leak Walk-Forward OOS Backtest using Bagged Calibrated Probabilities:
+ * Evaluates Ticket #1 and a diversified portfolio on untouched draws [testStart..totalSamples)
+ * using ONLY sum stats and pair co-occurrences observed strictly before each draw t.
+ */
 function simulateOosTicketWalkForward(
   sortedDraws: Draw[],
+  numbersByDraw: number[][],
+  sampleDrawIndices: number[],
   sampleX: Float64Array[],
   sampleY: Float64Array[],
-  trainCount: number,
+  baggedOosProbs: Float64Array[],
+  testStart: number,
   totalSamples: number,
   minNum: number,
   D: number,
   K: number,
   gapSeqLen: number,
-  diagnosticsSnapshot: CycleAnalysisSnapshot,
-  config: CycleNetConfig,
-  forwardDraw: (x: Float64Array) => void,
-  probsBuf: Float64Array
+  config: CycleNetConfig
 ): CycleNetOosTicketBacktest {
-  const drawsTested = Math.max(0, totalSamples - trainCount);
+  const drawsTested = Math.max(0, totalSamples - testStart);
   const featDim = gapSeqLen + 11;
   const hitCountsByBin = new Array<number>(K + 1).fill(0);
   let totalTicketHits = 0;
   let totalTop10Hits = 0;
   let maxHitsInDraw = 0;
   let bestDrawDate: string | null = null;
+
+  let portfolioBestSum = 0;
+  let portfolioAtLeast2Count = 0;
+  let portfolioAtLeast3Count = 0;
+  let portfolioMaxHitsInDraw = 0;
+
   const topN = Math.min(D, 10);
+  const maxNum = minNum + D - 1;
+  const theoreticalMeanSum = K * (minNum + (D - 1) / 2);
+  const theoreticalStdSum = Math.max(1, Math.sqrt((K * (D * D - 1)) / 12));
 
-  const diagByNum = new Map(diagnosticsSnapshot.ballDiagnostics.map((d) => [d.number, d]));
-  const meanSum = diagnosticsSnapshot.sumDistribution.meanSum;
-  const stdSum = diagnosticsSnapshot.sumDistribution.stdSum;
-  const sumMin = Math.round(meanSum - config.sumSigmaBand * stdSum);
-  const sumMax = Math.round(meanSum + config.sumSigmaBand * stdSum);
+  const firstTestDrawIdx = sampleDrawIndices[testStart] ?? numbersByDraw.length;
+  let sumTotal = 0;
+  let sumSqTotal = 0;
+  let seenCount = 0;
+  const causalHits = new Int32Array(D);
+  const causalCo = Array.from({ length: D }, () => new Int32Array(D));
 
-  const offsetDraw = sortedDraws.length - totalSamples;
+  const recordDrawCausally = (drawIdx: number) => {
+    const nums = numbersByDraw[drawIdx];
+    if (!nums || nums.length === 0) return;
+    let s = 0;
+    for (let i = 0; i < nums.length; i++) {
+      const ni = nums[i];
+      s += ni;
+      const bi = ni - minNum;
+      if (bi >= 0 && bi < D) {
+        causalHits[bi]++;
+        for (let j = i + 1; j < nums.length; j++) {
+          const bj = nums[j] - minNum;
+          if (bj >= 0 && bj < D) {
+            causalCo[bi][bj]++;
+            causalCo[bj][bi]++;
+          }
+        }
+      }
+    }
+    sumTotal += s;
+    sumSqTotal += s * s;
+    seenCount++;
+  };
 
-  for (let idx = trainCount; idx < totalSamples; idx++) {
-    forwardDraw(sampleX[idx]);
+  for (let t = 0; t < firstTestDrawIdx; t++) {
+    recordDrawCausally(t);
+  }
+
+  const maxOverlapAllowed =
+    config.maxTicketOverlap > 0 && K > 1 ? Math.min(K - 1, config.maxTicketOverlap) : K - 1;
+  const evalSize = Math.max(5, Math.min(12, config.portfolioSize || 5));
+
+  for (let idx = testStart; idx < totalSamples; idx++) {
+    const oi = idx - testStart;
+    const drawIdx = sampleDrawIndices[idx];
+    const probs = baggedOosProbs[oi];
     const x = sampleX[idx];
     const y = sampleY[idx];
 
+    const causalMeanSum = seenCount >= 10 ? sumTotal / seenCount : theoreticalMeanSum;
+    const causalStdSum =
+      seenCount >= 10
+        ? Math.max(1, Math.sqrt(Math.max(1, sumSqTotal / seenCount - causalMeanSum * causalMeanSum)))
+        : theoreticalStdSum;
+    const sumMin = Math.round(causalMeanSum - config.sumSigmaBand * causalStdSum);
+    const sumMax = Math.round(causalMeanSum + config.sumSigmaBand * causalStdSum);
+
     const scored: { num: number; prob: number; score: number }[] = [];
     for (let b = 0; b < D; b++) {
-      const p = probsBuf[b];
+      const p = probs ? probs[b] : K / D;
       const base = b * featDim;
       const sin1 = x[base + gapSeqLen + 1];
       const cos1 = x[base + gapSeqLen + 2];
-      const phaseCloseness = 0.5 * (cos1 + 1); // cos(2*pi*phase) peaks at phase=0,1,2
-      const snr = diagByNum.get(minNum + b)?.spectralSnr ?? 1.0;
-      const s = Math.log(Math.max(1e-6, p)) + 0.25 * phaseCloseness + 0.1 * (snr - 1) + 0.05 * sin1;
+      const cvNorm = x[base + gapSeqLen + 5];
+      const phaseCloseness = 0.5 * (cos1 + 1);
+      const causalRegularity = Math.max(0.4, Math.min(1.5, 1 - 0.3 * cvNorm));
+      const s =
+        Math.log(Math.max(1e-6, p)) +
+        0.25 * phaseCloseness +
+        0.12 * (causalRegularity - 1) +
+        0.05 * sin1;
       scored.push({ num: minNum + b, prob: p, score: s });
     }
 
-    // Top-10 probability capture
     const byProb = scored.slice().sort((a, b) => b.prob - a.prob);
     for (let i = 0; i < topN; i++) {
       if (y[byProb[i].num - minNum] === 1) totalTop10Hits++;
     }
 
-    // Select Ticket #1 respecting sum band + parity quickly
     scored.sort((a, b) => b.score - a.score);
-    const chosen = scored.slice(0, K);
-    if (config.applyStructuralFilters && K >= 3) {
-      for (let step = 0; step < K * 2; step++) {
-        const curSum = chosen.reduce((a, c) => a + c.num, 0);
-        if (curSum >= sumMin && curSum <= sumMax) break;
-        const needLower = curSum > sumMax;
-        let bestOut = -1;
-        let bestIn: { num: number; prob: number; score: number } | null = null;
-        let bestGain = -Infinity;
-        const chosenSet = new Set(chosen.map((c) => c.num));
-        for (let oi = 0; oi < chosen.length; oi++) {
-          for (const cand of scored.slice(0, Math.min(D, K + 12))) {
-            if (chosenSet.has(cand.num)) continue;
-            if (needLower && cand.num >= chosen[oi].num) continue;
-            if (!needLower && cand.num <= chosen[oi].num) continue;
-            const nextSum = curSum - chosen[oi].num + cand.num;
-            if (Math.abs(nextSum - meanSum) >= Math.abs(curSum - meanSum)) continue;
-            const g = cand.score - chosen[oi].score;
-            if (g > bestGain) {
-              bestGain = g;
-              bestOut = oi;
-              bestIn = cand;
+    const poolSlice = scored.slice(0, Math.min(D, K + 8));
+    const localCombos: { nums: number[]; score: number }[] = [];
+    const cur = new Array<number>(K);
+
+    const buildCombos = (startIdx: number, depth: number, curSum: number, curScore: number) => {
+      if (localCombos.length >= 260) return;
+      if (depth === K) {
+        if (config.applyStructuralFilters && K >= 3) {
+          if (curSum < sumMin || curSum > sumMax) return;
+          const evens = cur.filter((n) => n % 2 === 0).length;
+          if (evens === 0 || evens === K) return;
+          if (config.maxConsecutives > 0 && maxConsecutiveRun(cur) > config.maxConsecutives) return;
+          if (D >= 30 && K >= 5 && countDecades(cur) < 3) return;
+        }
+        let liftBonus = 0;
+        let pCount = 0;
+        if (seenCount >= 20) {
+          for (let i = 0; i < K; i++) {
+            const bi = cur[i] - minNum;
+            for (let j = i + 1; j < K; j++) {
+              const bj = cur[j] - minNum;
+              const expPair = (causalHits[bi] * causalHits[bj]) / Math.max(1, seenCount);
+              const lift = (causalCo[bi][bj] + 1) / (expPair + 1);
+              liftBonus += lift - 1;
+              pCount++;
             }
           }
         }
-        if (bestOut >= 0 && bestIn) chosen[bestOut] = bestIn;
-        else break;
+        const sortedCur = cur.slice().sort((a, b) => a - b);
+        const popEval = evaluateComboAntiPopularity(sortedCur, minNum, maxNum);
+        const evAdj = config.antiPopularityWeight * ((popEval.antiPopularityScore - 60) / 100) * 0.18;
+        const zPenalty = Math.abs((curSum - causalMeanSum) / Math.max(1, causalStdSum)) * 0.08;
+        localCombos.push({
+          nums: sortedCur,
+          score: curScore / K + (pCount > 0 ? (liftBonus / pCount) * 0.2 : 0) + evAdj - zPenalty,
+        });
+        return;
+      }
+      for (let i = startIdx; i <= poolSlice.length - (K - depth); i++) {
+        cur[depth] = poolSlice[i].num;
+        buildCombos(i + 1, depth + 1, curSum + poolSlice[i].num, curScore + poolSlice[i].score);
+      }
+    };
+    buildCombos(0, 0, 0, 0);
+
+    if (localCombos.length === 0) {
+      localCombos.push({
+        nums: scored.slice(0, K).map((c) => c.num).sort((a, b) => a - b),
+        score: 0,
+      });
+    } else {
+      localCombos.sort((a, b) => b.score - a.score);
+    }
+
+    const portfolio: number[][] = [];
+    for (let cap = maxOverlapAllowed; cap <= K - 1 && portfolio.length < evalSize; cap++) {
+      for (const cand of localCombos) {
+        if (portfolio.length >= evalSize) break;
+        const already = portfolio.some((ex) => ex.every((n, i) => n === cand.nums[i]));
+        if (already) continue;
+        const okOverlap = portfolio.every(
+          (ex) => cand.nums.filter((n) => ex.includes(n)).length <= cap
+        );
+        if (okOverlap) portfolio.push(cand.nums);
       }
     }
 
-    let hits = 0;
-    for (const c of chosen) {
-      if (y[c.num - minNum] === 1) hits++;
+    const ticket1 = portfolio[0];
+    let hits1 = 0;
+    for (const num of ticket1) {
+      if (y[num - minNum] === 1) hits1++;
     }
-    hitCountsByBin[hits]++;
-    totalTicketHits += hits;
-    if (hits > maxHitsInDraw) {
-      maxHitsInDraw = hits;
-      const dObj = sortedDraws[offsetDraw + idx];
-      bestDrawDate = dObj?.draw_date || null;
+    hitCountsByBin[hits1]++;
+    totalTicketHits += hits1;
+    if (hits1 > maxHitsInDraw) {
+      maxHitsInDraw = hits1;
+      bestDrawDate = sortedDraws[drawIdx]?.draw_date || null;
     }
+
+    let bestInPortfolio = hits1;
+    for (let tIdx = 1; tIdx < portfolio.length; tIdx++) {
+      let h = 0;
+      for (const num of portfolio[tIdx]) {
+        if (y[num - minNum] === 1) h++;
+      }
+      if (h > bestInPortfolio) bestInPortfolio = h;
+    }
+    portfolioBestSum += bestInPortfolio;
+    if (bestInPortfolio >= 2) portfolioAtLeast2Count++;
+    if (bestInPortfolio >= 3) portfolioAtLeast3Count++;
+    if (bestInPortfolio > portfolioMaxHitsInDraw) portfolioMaxHitsInDraw = bestInPortfolio;
+
+    recordDrawCausally(drawIdx);
   }
 
   const totalCombos = Math.max(1, nChooseK(D, K));
@@ -1636,6 +2119,10 @@ function simulateOosTicketWalkForward(
     theoreticalTop10Pct: (topN / Math.max(1, D)) * 100,
     maxHitsInDraw,
     bestDrawDate,
+    portfolioBestAvgHits: drawsTested > 0 ? portfolioBestSum / drawsTested : 0,
+    portfolioAtLeast2Pct: drawsTested > 0 ? (portfolioAtLeast2Count / drawsTested) * 100 : 0,
+    portfolioAtLeast3Pct: drawsTested > 0 ? (portfolioAtLeast3Count / drawsTested) * 100 : 0,
+    portfolioMaxHitsInDraw,
     hitDistribution,
   };
 }
@@ -1644,9 +2131,15 @@ export async function computeEnsembleBenchmarkOnDemand(
   draws: Draw[],
   pool: Pool,
   valDrawsCount: number,
-  lookbackDraws: number = 0
+  lookbackDraws: number = 0,
+  autoRegimeSegmentation: boolean = true
 ): Promise<{ name: string; logLoss: number; brierScore: number } | null> {
-  const { sortedDraws, numbersByDraw } = getSortedPoolDraws(draws, pool, lookbackDraws);
+  const { sortedDraws, numbersByDraw } = getSortedPoolDraws(
+    draws,
+    pool,
+    lookbackDraws,
+    autoRegimeSegmentation
+  );
   if (sortedDraws.length < 60) return null;
   await new Promise((resolve) => setTimeout(resolve, 10));
 
@@ -1707,34 +2200,358 @@ function countDecades(nums: number[]): number {
   return decs.size;
 }
 
-export function selectCycleNetCombinations(
+export function evaluateComboAntiPopularity(
+  sortedNums: number[],
+  minNum: number,
+  maxNum: number
+): {
+  antiPopularityScore: number;
+  popularityRiskScore: number;
+  birthdayCount: number;
+  endingDigitRepeats: number;
+  arithmeticPatternCount: number;
+  col7MaxCount: number;
+} {
+  const K = sortedNums.length;
+  const D = Math.max(1, maxNum - minNum + 1);
+  const birthdayCount = sortedNums.filter((n) => n >= 1 && n <= 31).length;
+
+  // Ending digit crowding
+  const digitCounts = new Int32Array(10);
+  const col7Counts = new Int32Array(7);
+  for (const n of sortedNums) {
+    digitCounts[Math.abs(n) % 10]++;
+    col7Counts[Math.abs(n - 1) % 7]++;
+  }
+  let endingDigitRepeats = 0;
+  for (let d = 0; d < 10; d++) {
+    if (digitCounts[d] > 1) endingDigitRepeats += digitCounts[d] - 1;
+  }
+  let col7MaxCount = 0;
+  for (let c = 0; c < 7; c++) {
+    if (col7Counts[c] > col7MaxCount) col7MaxCount = col7Counts[c];
+  }
+
+  // Arithmetic 3-term progressions (b - a === c - b)
+  const numSet = new Set(sortedNums);
+  let arithmeticPatternCount = 0;
+  for (let i = 0; i < K; i++) {
+    for (let j = i + 1; j < K; j++) {
+      const next = sortedNums[j] + (sortedNums[j] - sortedNums[i]);
+      if (next <= maxNum && numSet.has(next)) {
+        arithmeticPatternCount++;
+      }
+    }
+  }
+
+  const consecRun = maxConsecutiveRun(sortedNums);
+  const decades = countDecades(sortedNums);
+  const mult5Count = sortedNums.filter((n) => n % 5 === 0).length;
+  const mult7Count = sortedNums.filter((n) => n % 7 === 0).length;
+
+  let risk = 28;
+  // Birthday crowding penalty only applies when numbers > 31 exist
+  if (maxNum >= 36 && K >= 4) {
+    const expBirthday = K * (Math.max(0, 31 - minNum + 1) / D);
+    const excess = birthdayCount - expBirthday;
+    if (birthdayCount === K) risk += 24;
+    else if (birthdayCount === K - 1) risk += 12;
+    else if (excess <= -0.6) risk -= 12;
+    else if (excess < 0) risk -= 6;
+  }
+
+  if (consecRun >= 3) risk += 18;
+  else if (consecRun === 2) risk += 4;
+
+  if (arithmeticPatternCount > 0) risk += Math.min(26, arithmeticPatternCount * 9);
+  if (endingDigitRepeats >= 2) risk += (endingDigitRepeats - 1) * 7;
+  if (D >= 30 && K >= 5 && col7MaxCount >= 3) risk += 10;
+  if (D >= 30 && K >= 5 && decades <= 2) risk += 14;
+  else if (D >= 30 && K >= 5 && decades >= 4) risk -= 4;
+
+  if (mult5Count >= Math.max(3, K - 1)) risk += 10;
+  if (mult7Count >= Math.max(3, K - 1)) risk += 12;
+
+  const popularityRiskScore = Math.max(2, Math.min(98, Math.round(risk)));
+  const antiPopularityScore = Math.max(2, Math.min(98, 100 - popularityRiskScore));
+
+  return {
+    antiPopularityScore,
+    popularityRiskScore,
+    birthdayCount,
+    endingDigitRepeats,
+    arithmeticPatternCount,
+    col7MaxCount,
+  };
+}
+
+export function auditManualTicket(
+  rawNumbers: number[],
+  diagnostics: CycleAnalysisSnapshot,
+  config: CycleNetConfig,
+  ballPredictions?: CycleNetBallPrediction[]
+): ManualTicketAuditResult {
+  const minNum = diagnostics.minimum;
+  const maxNum = diagnostics.maximum;
+  const K = diagnostics.numbersDrawn;
+  const uniqueSorted = Array.from(new Set(rawNumbers.filter((n) => Number.isInteger(n)))).sort(
+    (a, b) => a - b
+  );
+
+  const outOfBounds = uniqueSorted.filter((n) => n < minNum || n > maxNum);
+  let validationError: string | null = null;
+  if (outOfBounds.length > 0) {
+    validationError = `Números fuera de rango [${minNum}–${maxNum}]: ${outOfBounds.join(', ')}`;
+  } else if (uniqueSorted.length !== K) {
+    validationError = `Se requieren exactamente ${K} números distintos (tienes ${uniqueSorted.length}).`;
+  }
+
+  const nums = uniqueSorted;
+  const sum = nums.reduce((a, b) => a + b, 0);
+  const { meanSum, stdSum, rangeMin, rangeMax } = diagnostics.sumDistribution;
+  const sumZScore = (sum - meanSum) / Math.max(1, stdSum);
+  const inSumRange = validationError === null && sum >= rangeMin && sum <= rangeMax;
+  const evenCount = nums.filter((n) => n % 2 === 0).length;
+  const oddCount = Math.max(0, nums.length - evenCount);
+  const maxConsec = maxConsecutiveRun(nums);
+  const decades = countDecades(nums);
+  const pop = evaluateComboAntiPopularity(nums, minNum, maxNum);
+
+  const diagByNum = new Map(diagnostics.ballDiagnostics.map((d) => [d.number, d]));
+  const predByNum = ballPredictions
+    ? new Map(ballPredictions.map((p) => [p.number, p]))
+    : null;
+
+  let phaseSum = 0;
+  let liftSum = 0;
+  let pairCount = 0;
+  let probSum = 0;
+  let lowNoiseCount = 0;
+
+  for (let i = 0; i < nums.length; i++) {
+    const ni = nums[i];
+    const d = diagByNum.get(ni);
+    phaseSum += d?.phase ?? 1.0;
+    if (d && d.regime !== 'noise') lowNoiseCount++;
+    if (predByNum) probSum += predByNum.get(ni)?.probability ?? diagnostics.theoreticalRate;
+    const idxI = ni - minNum;
+    for (let j = i + 1; j < nums.length; j++) {
+      const idxJ = nums[j] - minNum;
+      if (idxI >= 0 && idxJ >= 0 && idxI < diagnostics.pairLiftMatrix.length && idxJ < diagnostics.pairLiftMatrix.length) {
+        liftSum += diagnostics.pairLiftMatrix[idxI][idxJ] ?? 1;
+        pairCount++;
+      }
+    }
+  }
+
+  const meanPhase = nums.length > 0 ? phaseSum / nums.length : 0;
+  const meanPairLift = pairCount > 0 ? liftSum / pairCount : 1;
+  const meanProb = predByNum && nums.length > 0 ? probSum / nums.length : null;
+
+  const evLabel: ManualTicketAuditResult['evLabel'] =
+    pop.antiPopularityScore >= 68
+      ? 'EV Alto (Poco jugado)'
+      : pop.antiPopularityScore >= 46
+      ? 'EV Equilibrado'
+      : 'EV Bajo (Combinación muy popular)';
+
+  const strengths: string[] = [];
+  const warnings: string[] = [];
+
+  if (!validationError) {
+    if (inSumRange) {
+      strengths.push(`Suma ${sum} centrada en banda gaussiana [${rangeMin}–${rangeMax}] (Z=${sumZScore >= 0 ? '+' : ''}${sumZScore.toFixed(2)}).`);
+    } else {
+      warnings.push(`Suma ${sum} fuera de la banda central [${rangeMin}–${rangeMax}] (Z=${sumZScore >= 0 ? '+' : ''}${sumZScore.toFixed(2)}).`);
+    }
+
+    if (evenCount > 0 && oddCount > 0 && Math.abs(evenCount - oddCount) <= 2) {
+      strengths.push(`Paridad equilibrada (${evenCount}P / ${oddCount}I).`);
+    } else {
+      warnings.push(`Paridad muy sesgada (${evenCount}P / ${oddCount}I).`);
+    }
+
+    if (maxNum >= 36 && K >= 4) {
+      if (pop.birthdayCount === K) {
+        warnings.push(`Todos los números (100%) están en rango de fechas 1–31: alto riesgo de repartir bote.`);
+      } else if (pop.birthdayCount <= Math.ceil(K * 0.6)) {
+        strengths.push(`Buena cobertura por encima de 31 (${K - pop.birthdayCount} bolas altas): protege el premio esperado.`);
+      }
+    }
+
+    if (pop.arithmeticPatternCount > 0) {
+      warnings.push(`Contiene ${pop.arithmeticPatternCount} progresión(es) aritmética(s) obvia(s), patrón frecuente entre jugadores.`);
+    }
+    if (maxConsec > config.maxConsecutives && config.maxConsecutives > 0) {
+      warnings.push(`Tiene ${maxConsec} números consecutivos (límite activo ≤${config.maxConsecutives}).`);
+    }
+    if (diagnostics.maximum - diagnostics.minimum + 1 >= 30 && K >= 5) {
+      if (decades >= 4) strengths.push(`Excelente dispersión en ${decades} decenas distintas.`);
+      else if (decades <= 2) warnings.push(`Muy concentrado en solo ${decades} decenas.`);
+    }
+    if (meanPairLift >= 1.05) {
+      strengths.push(`Co-ocurrencia histórica de pares favorable (${meanPairLift.toFixed(2)}x).`);
+    }
+  }
+
+  return {
+    numbers: nums,
+    isValid: validationError === null,
+    validationError,
+    sum,
+    sumZScore,
+    inSumRange,
+    sumRangeMin: rangeMin,
+    sumRangeMax: rangeMax,
+    parity: `${evenCount}P / ${oddCount}I`,
+    decadesCovered: decades,
+    maxConsecRun: maxConsec,
+    birthdayCount: pop.birthdayCount,
+    endingDigitRepeats: pop.endingDigitRepeats,
+    arithmeticPatternCount: pop.arithmeticPatternCount,
+    antiPopularityScore: pop.antiPopularityScore,
+    popularityRiskScore: pop.popularityRiskScore,
+    evLabel,
+    meanPairLift,
+    meanPhase,
+    meanProb,
+    lowNoiseCount,
+    strengths,
+    warnings,
+  };
+}
+
+function computePortfolioCoverageMetrics(
+  selectedCombos: CycleNetCandidateCombo[],
+  blockNumbers: number[],
+  K: number,
+  selectionMode: 'wheeling' | 'diversified'
+): CycleNetPortfolioCoverage {
+  const blockSize = blockNumbers.length;
+  const idxMap = new Map<number, number>();
+  blockNumbers.forEach((n, idx) => idxMap.set(n, idx));
+
+  const ticketMasks: number[] = selectedCombos.map((c) => {
+    let mask = 0;
+    for (const n of c.numbers) {
+      const bIdx = idxMap.get(n);
+      if (bIdx !== undefined && bIdx < 30) mask |= 1 << bIdx;
+    }
+    return mask;
+  });
+
+  // Exact Pair (2-of-2) and Triple (3-of-3) coverage on blockNumbers
+  let totalPairs = 0;
+  let coveredPairs = 0;
+  let totalTriples = 0;
+  let coveredTriples = 0;
+
+  for (let i = 0; i < blockSize; i++) {
+    for (let j = i + 1; j < blockSize; j++) {
+      const pMask = (1 << i) | (1 << j);
+      totalPairs++;
+      if (ticketMasks.some((tm) => (tm & pMask) === pMask)) coveredPairs++;
+      if (K >= 3) {
+        for (let l = j + 1; l < blockSize; l++) {
+          const tMask = pMask | (1 << l);
+          totalTriples++;
+          if (ticketMasks.some((tm) => (tm & tMask) === tMask)) coveredTriples++;
+        }
+      }
+    }
+  }
+
+  // Exact combinatorial guarantee: out of all C(blockSize, K) winning outcomes falling in the block
+  const scenarioSize = Math.min(blockSize, Math.max(K, 2));
+  let totalScenarios = 0;
+  let hit2Scenarios = 0;
+  let hit3Scenarios = 0;
+
+  if (blockSize >= scenarioSize && blockSize <= 14) {
+    const walkScenarios = (start: number, depth: number, mask: number) => {
+      if (depth === scenarioSize) {
+        totalScenarios++;
+        let bestHits = 0;
+        for (let t = 0; t < ticketMasks.length; t++) {
+          const h = popcount32(ticketMasks[t] & mask);
+          if (h > bestHits) {
+            bestHits = h;
+            if (bestHits >= 3) break;
+          }
+        }
+        if (bestHits >= 2) hit2Scenarios++;
+        if (bestHits >= Math.min(3, scenarioSize)) hit3Scenarios++;
+        return;
+      }
+      for (let i = start; i <= blockSize - (scenarioSize - depth); i++) {
+        walkScenarios(i + 1, depth + 1, mask | (1 << i));
+      }
+    };
+    walkScenarios(0, 0, 0);
+  }
+
+  const uniqueBalls = new Set<number>();
+  let antiPopSum = 0;
+  for (const c of selectedCombos) {
+    for (const n of c.numbers) uniqueBalls.add(n);
+    antiPopSum += c.antiPopularityScore;
+  }
+
+  return {
+    portfolioSize: selectedCombos.length,
+    selectionMode,
+    blockSize,
+    blockNumbers,
+    pairCoveragePct: totalPairs > 0 ? (coveredPairs / totalPairs) * 100 : 100,
+    tripleCoveragePct: totalTriples > 0 ? (coveredTriples / totalTriples) * 100 : 100,
+    guarantee2IfKPct: totalScenarios > 0 ? (hit2Scenarios / totalScenarios) * 100 : 100,
+    guarantee3IfKPct: totalScenarios > 0 ? (hit3Scenarios / totalScenarios) * 100 : 100,
+    uniqueBallsUsed: uniqueBalls.size,
+    avgAntiPopularityScore:
+      selectedCombos.length > 0 ? antiPopSum / selectedCombos.length : 50,
+  };
+}
+
+export function selectCycleNetPortfolio(
   ballPredictions: CycleNetBallPrediction[],
   diagByNum: Map<number, BallCycleDiagnostic>,
   attentionMatrix: number[][],
   pairLiftMatrix: number[][],
   minNum: number,
+  maxNum: number,
   K: number,
   meanSum: number,
   stdSum: number,
   sumSigmaBand: number = 1.5,
   maxConsecutives: number = 2,
-  applyStructuralFilters: boolean = true
-): CycleNetCandidateCombo[] {
+  maxTicketOverlap: number = 3,
+  applyStructuralFilters: boolean = true,
+  portfolioSize: number = 5,
+  selectionMode: 'wheeling' | 'diversified' = 'wheeling',
+  antiPopularityWeight: number = 0.35
+): { combos: CycleNetCandidateCombo[]; coverage: CycleNetPortfolioCoverage } {
   const clampedSigma = Math.max(0.75, Math.min(3.0, sumSigmaBand));
   const sumRangeMin = Math.round(meanSum - clampedSigma * stdSum);
   const sumRangeMax = Math.round(meanSum + clampedSigma * stdSum);
   const domainSize = ballPredictions.length;
+  const targetPortfolioCount = Math.max(1, Math.min(12, Math.round(portfolioSize || 5)));
 
   const sorted = ballPredictions.slice().sort((a, b) => b.jointScore - a.jointScore);
-  // Build balanced pool: Top-12 overall + up to 5 top candidates from underrepresented low/mid/high zones
+  // Core wheeling block size (capped cleanly at 12-13 so bitmask covering is exact and instant)
+  const wheelBlockLimit = Math.min(domainSize, Math.max(K + 5, targetPortfolioCount >= 10 ? 13 : 12));
+  const blockNumbers = sorted
+    .slice(0, wheelBlockLimit)
+    .map((b) => b.number)
+    .sort((a, b) => a - b);
+
   const topMap = new Map<number, CycleNetBallPrediction>();
-  for (const item of sorted.slice(0, Math.min(sorted.length, Math.max(K + 6, 13)))) {
+  for (const item of sorted.slice(0, Math.min(sorted.length, Math.max(K + 7, 14)))) {
     topMap.set(item.number, item);
   }
   if (sorted.length > 16) {
     const midPoint = minNum + domainSize / 2;
     for (const item of sorted) {
-      if (topMap.size >= 17) break;
+      if (topMap.size >= 18) break;
       if (item.number < midPoint && !topMap.has(item.number)) topMap.set(item.number, item);
     }
   }
@@ -1745,7 +2562,7 @@ export function selectCycleNetCombinations(
   let visited = 0;
 
   const explore = (startIdx: number, depth: number) => {
-    if (visited >= 7500 || combos.length >= 1500) return;
+    if (visited >= 9500 || combos.length >= 2000) return;
     if (depth === K) {
       visited++;
       const nums = chosen.map((c) => c.number).sort((a, b) => a - b);
@@ -1790,12 +2607,16 @@ export function selectCycleNetCombinations(
         }
       }
 
+      const pop = evaluateComboAntiPopularity(nums, minNum, maxNum);
+      const evBoost = antiPopularityWeight * ((pop.antiPopularityScore - 55) / 100) * 0.35;
+
       const meanAttn = pairCount > 0 ? attnPairSum / pairCount : 0;
       const meanLift = pairCount > 0 ? liftPairSum / pairCount : 1.0;
       const comboScore =
         jointSum / K +
         meanAttn * 2.4 +
         (meanLift - 1) * 0.35 +
+        evBoost +
         (decadesCovered >= 4 ? 0.04 : 0) -
         Math.abs(sumZ) * 0.08;
 
@@ -1806,8 +2627,8 @@ export function selectCycleNetCombinations(
       const lowNoiseBalls = nums.filter((n) => (diagByNum.get(n)?.regime ?? 'noise') !== 'noise').length;
 
       const reasons: string[] = [
-        `${matureBalls}/${K} en fase · ${lowNoiseBalls}/${K} con señal/mixto · ${decadesCovered} decenas (máx ${consecRun} consec.)`,
-        `Lift pares ${meanLift.toFixed(2)}x · Atención ${(meanAttn * 100).toFixed(2)}% · SNR ${(snrSum / K).toFixed(2)}x`,
+        `${matureBalls}/${K} en fase · ${lowNoiseBalls}/${K} señal/mixto · EV Anti-Pop ${pop.antiPopularityScore}/100`,
+        `Lift ${meanLift.toFixed(2)}x · Atención ${(meanAttn * 100).toFixed(2)}% · ${decadesCovered} decenas (máx ${consecRun} consec.)`,
         `Suma ${sum} (rango ${sumRangeMin}–${sumRangeMax}, Z=${sumZ >= 0 ? '+' : ''}${sumZ.toFixed(2)})`,
       ];
 
@@ -1822,6 +2643,9 @@ export function selectCycleNetCombinations(
         meanPairLift: meanLift,
         maxConsecRun: consecRun,
         decadesCovered,
+        antiPopularityScore: pop.antiPopularityScore,
+        popularityRiskScore: pop.popularityRiskScore,
+        birthdayCount: pop.birthdayCount,
         sum,
         sumZScore: sumZ,
         inSumRange,
@@ -1841,7 +2665,6 @@ export function selectCycleNetCombinations(
 
   explore(0, 0);
 
-  // If filters were too strict, repair deterministically using remaining sorted balls
   if (combos.length === 0 && sorted.length >= K) {
     const picked = sorted.slice(0, K);
     const chosenSet = new Set(picked.map((p) => p.number));
@@ -1885,6 +2708,7 @@ export function selectCycleNetCombinations(
     const sumZ = (sum - meanSum) / Math.max(1, stdSum);
     const evenCount = fallbackNums.filter((n) => n % 2 === 0).length;
     const inRange = sum >= sumRangeMin && sum <= sumRangeMax;
+    const pop = evaluateComboAntiPopularity(fallbackNums, minNum, maxNum);
     combos.push({
       rank: 1,
       numbers: fallbackNums,
@@ -1896,6 +2720,9 @@ export function selectCycleNetCombinations(
       meanPairLift: 1.0,
       maxConsecRun: maxConsecutiveRun(fallbackNums),
       decadesCovered: countDecades(fallbackNums),
+      antiPopularityScore: pop.antiPopularityScore,
+      popularityRiskScore: pop.popularityRiskScore,
+      birthdayCount: pop.birthdayCount,
       sum,
       sumZScore: sumZ,
       inSumRange: inRange,
@@ -1903,27 +2730,164 @@ export function selectCycleNetCombinations(
       sumRangeMax,
       parity: `${evenCount}P / ${K - evenCount}I`,
       reasons: [
-        `Suma ${sum} (rango ${sumRangeMin}–${sumRangeMax}, Z=${sumZ >= 0 ? '+' : ''}${sumZ.toFixed(2)}) · Ajuste neural dentro de banda`,
+        `EV Anti-Pop ${pop.antiPopularityScore}/100 · Suma ${sum} (Z=${sumZ >= 0 ? '+' : ''}${sumZ.toFixed(2)})`,
       ],
     });
   }
 
   combos.sort((a, b) => b.jointScore - a.jointScore);
+  const targetOverlap =
+    maxTicketOverlap > 0 && K > 1 ? Math.min(K - 1, maxTicketOverlap) : Math.max(0, K - 1);
+
   const selected: CycleNetCandidateCombo[] = [];
-  for (const c of combos) {
-    if (selected.length === 0) {
-      selected.push({ ...c, rank: 1 });
-    } else if (selected.length < 5) {
-      const tooSimilar = selected.some((s) => {
-        const overlap = c.numbers.filter((n) => s.numbers.includes(n)).length;
-        return overlap >= K && K > 1;
-      });
-      if (!tooSimilar) {
-        selected.push({ ...c, rank: selected.length + 1 });
+
+  if (selectionMode === 'wheeling' && combos.length > 1) {
+    // Submodular Joint Set-Cover Optimizer maximizing Pair (2-of-2) + Triple (3-of-3) block coverage + EV quality
+    const poolIdxMap = new Map<number, number>();
+    topPool.forEach((b, idx) => poolIdxMap.set(b.number, idx));
+    const comboMasks = combos.map((c) => {
+      let m = 0;
+      for (const n of c.numbers) {
+        const bi = poolIdxMap.get(n);
+        if (bi !== undefined && bi < 24) m |= 1 << bi;
+      }
+      return m;
+    });
+
+    const pairKeys = new Map<number, number>();
+    const tripleKeys = new Map<number, number>();
+    const comboPairs: number[][] = combos.map((c) => {
+      const ps: number[] = [];
+      for (let i = 0; i < c.numbers.length; i++) {
+        for (let j = i + 1; j < c.numbers.length; j++) {
+          const pk = (c.numbers[i] << 8) | c.numbers[j];
+          if (!pairKeys.has(pk)) pairKeys.set(pk, pairKeys.size);
+          ps.push(pairKeys.get(pk)!);
+        }
+      }
+      return ps;
+    });
+    const comboTriples: number[][] = combos.map((c) => {
+      const ts: number[] = [];
+      if (c.numbers.length >= 3) {
+        for (let i = 0; i < c.numbers.length; i++) {
+          for (let j = i + 1; j < c.numbers.length; j++) {
+            for (let l = j + 1; l < c.numbers.length; l++) {
+              const tk = (c.numbers[i] << 16) | (c.numbers[j] << 8) | c.numbers[l];
+              if (!tripleKeys.has(tk)) tripleKeys.set(tk, tripleKeys.size);
+              ts.push(tripleKeys.get(tk)!);
+            }
+          }
+        }
+      }
+      return ts;
+    });
+
+    const coveredPairs = new Uint8Array(pairKeys.size);
+    const coveredTriples = new Uint8Array(tripleKeys.size);
+    const chosenIndices: number[] = [];
+    const chosenMaskList: number[] = [];
+    const maxCap = Math.min(combos.length, targetPortfolioCount);
+
+    // Seed #1 with top-ranked combo
+    chosenIndices.push(0);
+    chosenMaskList.push(comboMasks[0]);
+    for (const p of comboPairs[0]) coveredPairs[p] = 1;
+    for (const t of comboTriples[0]) coveredTriples[t] = 1;
+
+    while (chosenIndices.length < maxCap) {
+      let bestIdx = -1;
+      let bestUtility = -Infinity;
+
+      // Prefer candidates respecting targetOverlap; relax cap only if needed
+      for (let cap = targetOverlap; cap <= Math.max(0, K - 1) && bestIdx === -1; cap++) {
+        for (let ci = 1; ci < combos.length; ci++) {
+          if (chosenIndices.includes(ci)) continue;
+          const m = comboMasks[ci];
+          const okOverlap = chosenMaskList.every((em) => popcount32(m & em) <= cap);
+          if (!okOverlap) continue;
+
+          let newPairs = 0;
+          for (const p of comboPairs[ci]) {
+            if (coveredPairs[p] === 0) newPairs++;
+          }
+          let newTriples = 0;
+          for (const t of comboTriples[ci]) {
+            if (coveredTriples[t] === 0) newTriples++;
+          }
+
+          const qualityNorm = combos[ci].jointScore - combos[0].jointScore;
+          const utility = newTriples * 1.0 + newPairs * 1.85 + qualityNorm * 3.5;
+          if (utility > bestUtility) {
+            bestUtility = utility;
+            bestIdx = ci;
+          }
+        }
+      }
+
+      if (bestIdx === -1) break;
+      chosenIndices.push(bestIdx);
+      chosenMaskList.push(comboMasks[bestIdx]);
+      for (const p of comboPairs[bestIdx]) coveredPairs[p] = 1;
+      for (const t of comboTriples[bestIdx]) coveredTriples[t] = 1;
+    }
+
+    chosenIndices.forEach((ci, rankIdx) => {
+      selected.push({ ...combos[ci], rank: rankIdx + 1 });
+    });
+  } else {
+    for (let cap = targetOverlap; cap <= Math.max(0, K - 1) && selected.length < targetPortfolioCount; cap++) {
+      for (const c of combos) {
+        if (selected.length >= targetPortfolioCount) break;
+        const alreadyPicked = selected.some((s) => s.numbers.every((n, idx) => n === c.numbers[idx]));
+        if (alreadyPicked) continue;
+        if (selected.length === 0) {
+          selected.push({ ...c, rank: 1 });
+          continue;
+        }
+        const respectsOverlap = selected.every((s) => {
+          const overlap = c.numbers.filter((n) => s.numbers.includes(n)).length;
+          return overlap <= cap;
+        });
+        if (respectsOverlap) {
+          selected.push({ ...c, rank: selected.length + 1 });
+        }
       }
     }
-    if (selected.length >= 5) break;
   }
 
-  return selected;
+  const coverage = computePortfolioCoverageMetrics(selected, blockNumbers, K, selectionMode);
+  return { combos: selected, coverage };
+}
+
+export function selectCycleNetCombinations(
+  ballPredictions: CycleNetBallPrediction[],
+  diagByNum: Map<number, BallCycleDiagnostic>,
+  attentionMatrix: number[][],
+  pairLiftMatrix: number[][],
+  minNum: number,
+  K: number,
+  meanSum: number,
+  stdSum: number,
+  sumSigmaBand: number = 1.5,
+  maxConsecutives: number = 2,
+  maxTicketOverlap: number = 3,
+  applyStructuralFilters: boolean = true
+): CycleNetCandidateCombo[] {
+  const maxNum = minNum + Math.max(1, ballPredictions.length) - 1;
+  return selectCycleNetPortfolio(
+    ballPredictions,
+    diagByNum,
+    attentionMatrix,
+    pairLiftMatrix,
+    minNum,
+    maxNum,
+    K,
+    meanSum,
+    stdSum,
+    sumSigmaBand,
+    maxConsecutives,
+    maxTicketOverlap,
+    applyStructuralFilters
+  ).combos;
 }

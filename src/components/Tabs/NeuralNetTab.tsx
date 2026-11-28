@@ -14,22 +14,30 @@ import {
 } from '../../types/lottery';
 import { LottoStorage } from '../../services/storage';
 import {
+  auditManualTicket,
+  clearCachedCycleNetSession,
   computeCycleNoiseDiagnostics,
   computeEnsembleBenchmarkOnDemand,
   DEFAULT_CYCLENET_CONFIG,
   getCachedCycleNetSession,
-  selectCycleNetCombinations,
+  selectCycleNetPortfolio,
   setCachedCycleNetSession,
   trainCycleNeuralNetwork,
 } from '../../services/cycleNeuralEngine';
 import { LottoBall } from '../LottoBall';
+import { TabPdfButton } from '../Reports/TabReportsPanel';
+import { buildNeuralNetTabReport } from '../../services/tabReportService';
+import { downloadSingleTabPdf } from '../../services/pdfReportGenerator';
 import {
   Activity,
   ArrowUpDown,
   BarChart2,
   Check,
+  ClipboardCheck,
   Copy,
   Crosshair,
+  Download,
+  FileText,
   Grid,
   Layers,
   Play,
@@ -37,7 +45,9 @@ import {
   RotateCcw,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Square,
+  Trash2,
   TrendingDown,
 } from 'lucide-react';
 
@@ -57,6 +67,7 @@ type SortKey =
   | 'cvRatio'
   | 'spectralSnr'
   | 'permutationPValue'
+  | 'fdrQValue'
   | 'splitHalfStability'
   | 'probability';
 
@@ -124,6 +135,8 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
   const [hoveredCell, setHoveredCell] = useState<{ i: number; j: number } | null>(null);
   const [hoveredEpochIdx, setHoveredEpochIdx] = useState<number | null>(null);
   const [copiedComboRank, setCopiedComboRank] = useState<number | null>(null);
+  const [copiedAllPortfolio, setCopiedAllPortfolio] = useState<boolean>(false);
+  const [manualTicketInput, setManualTicketInput] = useState<string>('');
 
   const cancelRef = useRef<boolean>(false);
 
@@ -207,7 +220,8 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
       activePool,
       config.lookbackDraws,
       config.noiseSnrThreshold,
-      config.sumSigmaBand
+      config.sumSigmaBand,
+      config.autoRegimeSegmentation
     );
   }, [
     activeDraws,
@@ -216,6 +230,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
     config.lookbackDraws,
     config.noiseSnrThreshold,
     config.sumSigmaBand,
+    config.autoRegimeSegmentation,
   ]);
 
   // Ensure a valid inspected ball is always selected
@@ -244,27 +259,33 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
     return m;
   }, [trainingResult]);
 
-  // Re-evaluate structural combo filters instantaneously when toggled or sum band adjusted
-  const effectiveCandidateCombos = useMemo(() => {
-    if (!trainingResult) return [];
+  // Re-evaluate portfolio combos + exact Wheeling (t-si-m) coverage instantaneously on parameter changes
+  const effectivePortfolio = useMemo(() => {
+    if (!trainingResult) return { combos: [], coverage: null };
     const diagByNum = new Map(diagnostics.ballDiagnostics.map((d) => [d.number, d]));
 
-    return selectCycleNetCombinations(
+    return selectCycleNetPortfolio(
       trainingResult.ballPredictions,
       diagByNum,
       trainingResult.attentionMatrix,
       diagnostics.pairLiftMatrix,
       activePool.minimum,
+      activePool.maximum,
       activePool.numbers_drawn,
       diagnostics.sumDistribution.meanSum,
       diagnostics.sumDistribution.stdSum,
       config.sumSigmaBand,
       config.maxConsecutives,
-      config.applyStructuralFilters
+      config.maxTicketOverlap,
+      config.applyStructuralFilters,
+      config.portfolioSize,
+      config.selectionMode,
+      config.antiPopularityWeight
     );
   }, [
     trainingResult,
     activePool.minimum,
+    activePool.maximum,
     activePool.numbers_drawn,
     diagnostics.ballDiagnostics,
     diagnostics.pairLiftMatrix,
@@ -272,8 +293,32 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
     diagnostics.sumDistribution.stdSum,
     config.sumSigmaBand,
     config.maxConsecutives,
+    config.maxTicketOverlap,
     config.applyStructuralFilters,
+    config.portfolioSize,
+    config.selectionMode,
+    config.antiPopularityWeight,
   ]);
+  const effectiveCandidateCombos = effectivePortfolio.combos;
+  const effectiveCoverage = effectivePortfolio.coverage;
+
+  const parsedManualNumbers = useMemo(() => {
+    const tokens = manualTicketInput
+      .split(/[\s,;|\-]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    return tokens.map((t) => Number(t)).filter((n) => Number.isInteger(n));
+  }, [manualTicketInput]);
+
+  const manualAudit = useMemo(() => {
+    if (parsedManualNumbers.length === 0) return null;
+    return auditManualTicket(
+      parsedManualNumbers,
+      diagnostics,
+      config,
+      trainingResult?.ballPredictions
+    );
+  }, [parsedManualNumbers, diagnostics, config, trainingResult?.ballPredictions]);
 
   const sortedBallRows = useMemo(() => {
     const rows = diagnostics.ballDiagnostics.slice();
@@ -349,7 +394,8 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
         activeDraws,
         activePool,
         trainingResult.valDraws,
-        config.lookbackDraws
+        config.lookbackDraws,
+        config.autoRegimeSegmentation
       );
       if (bench) {
         const updated: CycleNetTrainingResult = {
@@ -374,7 +420,8 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
         secondaryPool,
         config.lookbackDraws,
         config.noiseSnrThreshold,
-        config.sumSigmaBand
+        config.sumSigmaBand,
+        config.autoRegimeSegmentation
       );
       if (secDiag.drawsAnalyzed < 30) {
         setTrainError(`No hay suficientes sorteos en ${secondaryPool.pool_id} para acoplar.`);
@@ -384,6 +431,8 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
         ...config,
         epochs: Math.min(config.epochs, 18),
         hiddenDim: Math.min(config.hiddenDim, 16),
+        portfolioSize: Math.max(5, config.portfolioSize),
+        baggingSeeds: 1,
       };
       const secRes = await trainCycleNeuralNetwork(
         activeDraws,
@@ -400,6 +449,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
           .slice(0, secondaryPool.numbers_drawn)
           .map((p) => p.number)
           .sort((a, b) => a - b);
+      const rotatedCombos = secRes.candidateCombos.slice(0, Math.max(5, config.portfolioSize)).map((c) => c.numbers);
       const secMeanProb =
         secRes.ballPredictions
           .filter((p) => secNums.includes(p.number))
@@ -411,6 +461,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
           poolId: secondaryPool.pool_id,
           poolKind: secondaryPool.kind,
           numbers: secNums,
+          rotatedCombos: rotatedCombos.length > 0 ? rotatedCombos : [secNums],
           meanProb: secMeanProb,
         },
       };
@@ -428,6 +479,13 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
     setIsTraining(false);
   };
 
+  const handleClearSavedSession = () => {
+    clearCachedCycleNetSession(selectedLotteryId, activePool.pool_id);
+    setTrainingResult(null);
+    setLiveEpochs([]);
+    setMatrixMode('synchrony');
+  };
+
   const handleCopyCombo = (rank: number, nums: number[], bonusNums?: number[], bonusLabel?: string) => {
     const text =
       bonusNums && bonusNums.length > 0
@@ -436,6 +494,133 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
     navigator.clipboard.writeText(text);
     setCopiedComboRank(rank);
     setTimeout(() => setCopiedComboRank(null), 1800);
+  };
+
+  const handleCopyAllPortfolio = () => {
+    if (effectiveCandidateCombos.length === 0) return;
+    const coupledSec = trainingResult?.coupledSecondaryPool;
+    const lines = effectiveCandidateCombos.map((c, idx) => {
+      const rowBonus =
+        coupledSec?.rotatedCombos && coupledSec.rotatedCombos.length > 0
+          ? coupledSec.rotatedCombos[idx % coupledSec.rotatedCombos.length]
+          : coupledSec?.numbers;
+      const bonusPart =
+        rowBonus && rowBonus.length > 0 ? ` + ${coupledSec?.poolId || 'Extra'}: ${rowBonus.join(', ')}` : '';
+      return `#${c.rank}: ${c.numbers.join(', ')}${bonusPart} | Suma ${c.sum} | EV ${c.antiPopularityScore}/100`;
+    });
+    navigator.clipboard.writeText(lines.join('\n'));
+    setCopiedAllPortfolio(true);
+    setTimeout(() => setCopiedAllPortfolio(false), 1800);
+  };
+
+  const handleExportPortfolio = (format: 'txt' | 'csv') => {
+    if (effectiveCandidateCombos.length === 0) return;
+    const coupledSec = trainingResult?.coupledSecondaryPool;
+    const stamp = new Date().toISOString().slice(0, 10);
+    let content = '';
+    let mime = 'text/plain;charset=utf-8';
+
+    if (format === 'csv') {
+      mime = 'text/csv;charset=utf-8';
+      const header = [
+        'Rank',
+        'Numeros',
+        coupledSec ? coupledSec.poolId : 'Secundario',
+        'Suma',
+        'SumaZ',
+        'Paridad',
+        'Decenas',
+        'MaxConsecutivos',
+        'AntiPopularidadEV',
+        'LiftPares',
+        'ProbMediaPct',
+      ].join(',');
+      const rows = effectiveCandidateCombos.map((c, idx) => {
+        const rowBonus =
+          coupledSec?.rotatedCombos && coupledSec.rotatedCombos.length > 0
+            ? coupledSec.rotatedCombos[idx % coupledSec.rotatedCombos.length]
+            : coupledSec?.numbers;
+        return [
+          c.rank,
+          `"${c.numbers.join(' ')}"`,
+          `"${rowBonus ? rowBonus.join(' ') : ''}"`,
+          c.sum,
+          c.sumZScore.toFixed(2),
+          c.parity,
+          c.decadesCovered,
+          c.maxConsecRun,
+          c.antiPopularityScore,
+          c.meanPairLift.toFixed(2),
+          (c.meanProb * 100).toFixed(2),
+        ].join(',');
+      });
+      content = [header, ...rows].join('\n');
+    } else {
+      const covLine = effectiveCoverage
+        ? `Modo: ${effectiveCoverage.selectionMode.toUpperCase()} (${effectiveCoverage.portfolioSize} boletos) | Bloque [${effectiveCoverage.blockNumbers.join(', ')}] | Cobertura Pares: ${effectiveCoverage.pairCoveragePct.toFixed(1)}% | Tríos: ${effectiveCoverage.tripleCoveragePct.toFixed(1)}% | Garantía >=3 si K en bloque: ${effectiveCoverage.guarantee3IfKPct.toFixed(1)}%`
+        : '';
+      const header = [
+        `CARTERA CYCLENET · ${selectedLotteryId.toUpperCase()} (${activePool.pool_id}) · ${stamp}`,
+        `Régimen: ${diagnostics.regimeInfo.reason}`,
+        covLine,
+        '----------------------------------------------------------------------',
+      ].filter(Boolean);
+      const rows = effectiveCandidateCombos.map((c, idx) => {
+        const rowBonus =
+          coupledSec?.rotatedCombos && coupledSec.rotatedCombos.length > 0
+            ? coupledSec.rotatedCombos[idx % coupledSec.rotatedCombos.length]
+            : coupledSec?.numbers;
+        const secStr =
+          rowBonus && rowBonus.length > 0 ? ` + ${coupledSec?.poolId}: [${rowBonus.join(', ')}]` : '';
+        return `#${String(c.rank).padStart(2, '0')} | [${c.numbers.join(', ')}]${secStr} | Suma ${c.sum} (Z=${c.sumZScore >= 0 ? '+' : ''}${c.sumZScore.toFixed(2)}) | ${c.parity} | EV Anti-Pop: ${c.antiPopularityScore}/100`;
+      });
+      content = [...header, ...rows].join('\n');
+    }
+
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cartera_${selectedLotteryId}_${activePool.pool_id}_${stamp}.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleGenerateHighEvManualSample = () => {
+    const K = activePool.numbers_drawn;
+    const minN = activePool.minimum;
+    const maxN = activePool.maximum;
+    const picked = new Set<number>();
+    const highPool: number[] = [];
+    for (let n = minN; n <= maxN; n++) {
+      if (n > 31 || maxN < 36) highPool.push(n);
+    }
+    const allPool: number[] = [];
+    for (let n = minN; n <= maxN; n++) allPool.push(n);
+
+    // Pick balanced mix biased above 31 to maximize anti-popularity EV inside sum band
+    let bestNums: number[] = [];
+    let bestScore = -1;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      picked.clear();
+      const targetHigh = maxN >= 36 ? Math.min(highPool.length, Math.max(2, Math.ceil(K * 0.6))) : 0;
+      while (picked.size < targetHigh) {
+        picked.add(highPool[Math.floor(Math.random() * highPool.length)]);
+      }
+      while (picked.size < K) {
+        picked.add(allPool[Math.floor(Math.random() * allPool.length)]);
+      }
+      const cand = Array.from(picked).sort((a, b) => a - b);
+      const audit = auditManualTicket(cand, diagnostics, config);
+      const score = audit.antiPopularityScore + (audit.inSumRange ? 25 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestNums = cand;
+      }
+    }
+    setManualTicketInput(bestNums.join(', '));
   };
 
   const activeEpochsSeries = isTraining ? liveEpochs : trainingResult?.epochHistory || [];
@@ -558,9 +743,14 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
             </div>
           )}
 
-          <div className="text-xs font-mono tabular-nums text-slate-400 flex items-center gap-2">
+          <div className="text-xs font-mono tabular-nums text-slate-400 flex flex-wrap items-center gap-2">
             <span>
-              MUESTRA: <strong className="text-slate-100">{diagnostics.drawsAnalyzed}</strong> sorteos
+              MUESTRA:{' '}
+              <strong className="text-slate-100">{diagnostics.drawsAnalyzed}</strong>
+              {diagnostics.regimeInfo.applied && (
+                <span className="text-cyan-400">/{diagnostics.regimeInfo.totalRawDraws}</span>
+              )}{' '}
+              sorteos
             </span>
             <span>·</span>
             <span>
@@ -576,7 +766,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-4 text-xs font-mono tabular-nums">
+        <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
           <div className="flex items-center gap-1.5">
             <span className="text-slate-400 uppercase text-[11px]">Estado Estructural:</span>
             <span className={`font-semibold whitespace-nowrap ${verdictInfo.toneClass}`}>
@@ -584,22 +774,48 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
             </span>
           </div>
           {trainingResult && (
-            <div className="text-slate-300 border-l border-slate-800 pl-4">
-              OOS LOG-LOSS:{' '}
-              <strong
-                className={
-                  trainingResult.finalValLogLoss < trainingResult.uniformBaselineLogLoss
-                    ? 'text-emerald-400'
-                    : 'text-rose-400'
-                }
-              >
-                {trainingResult.finalValLogLoss.toFixed(5)}
-              </strong>{' '}
-              <span className="text-slate-500">
-                (Azar {trainingResult.uniformBaselineLogLoss.toFixed(5)})
+            <div className="flex items-center gap-3 text-slate-300 border-l border-slate-800 pl-4">
+              <span>
+                OOS LOG-LOSS:{' '}
+                <strong
+                  className={
+                    trainingResult.finalValLogLoss < trainingResult.uniformBaselineLogLoss
+                      ? 'text-emerald-400'
+                      : 'text-rose-400'
+                  }
+                >
+                  {trainingResult.finalValLogLoss.toFixed(5)}
+                </strong>{' '}
+                <span className="text-slate-500">
+                  (Azar {trainingResult.uniformBaselineLogLoss.toFixed(5)})
+                </span>
               </span>
+              <button
+                type="button"
+                onClick={handleClearSavedSession}
+                className="text-[11px] text-slate-500 hover:text-rose-400 flex items-center gap-1 cursor-pointer"
+                title="Borrar sesión guardada en navegador"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
             </div>
           )}
+          <TabPdfButton
+            label="PDF CycleNet (Top 5)"
+            disabled={activeDraws.length === 0}
+            onGenerate={async () => {
+              const activeLottery = lotteries.find((l) => l.lottery_id === selectedLotteryId);
+              if (!activeLottery) return;
+              const rep = await buildNeuralNetTabReport({
+                lottery: activeLottery,
+                draws: activeDraws,
+                ruleset: activeRuleset,
+                existingResult: trainingResult,
+                existingConfig: config,
+              });
+              downloadSingleTabPdf(rep);
+            }}
+          />
         </div>
       </div>
 
@@ -873,6 +1089,36 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
 
             <div>
               <div className="flex justify-between text-[11px] font-mono mb-1">
+                <span className="text-slate-400">Diversidad Cartera (Solape Máx.)</span>
+                <span className="text-cyan-300 tabular-nums">
+                  {config.maxTicketOverlap === 0 ? 'Sin límite' : `≤ ${config.maxTicketOverlap} iguales`}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {[
+                  { val: 2, label: '≤2' },
+                  { val: 3, label: '≤3' },
+                  { val: 4, label: '≤4' },
+                  { val: 0, label: 'Libre' },
+                ].map((opt) => (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => setConfig((c) => ({ ...c, maxTicketOverlap: opt.val }))}
+                    className={`py-1 text-[11px] font-mono rounded border cursor-pointer ${
+                      config.maxTicketOverlap === opt.val
+                        ? 'bg-slate-800 border-cyan-500 text-cyan-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="flex justify-between text-[11px] font-mono mb-1">
                 <span className="text-slate-400">Parada Temprana (OOS)</span>
                 <span className="text-cyan-300 tabular-nums">
                   {config.earlyStoppingPatience === 0
@@ -898,20 +1144,145 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                 ))}
               </div>
             </div>
+
+            {/* Portfolio Mode, Size, Anti-Popularity EV, Bagging */}
+            <div className="pt-2 border-t border-slate-800 space-y-2.5">
+              <div>
+                <div className="flex justify-between text-[11px] font-mono mb-1">
+                  <span className="text-slate-400">Modo & Tamaño Cartera</span>
+                  <span className="text-cyan-300 tabular-nums">
+                    {config.selectionMode === 'wheeling' ? 'Wheeling' : 'Diverso'} · {config.portfolioSize} bol.
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1 mb-1.5">
+                  {[
+                    { id: 'wheeling' as const, label: 'Wheeling t-si-m' },
+                    { id: 'diversified' as const, label: 'Solape Directo' },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setConfig((c) => ({ ...c, selectionMode: m.id }))}
+                      className={`py-1 text-[11px] font-mono rounded border cursor-pointer ${
+                        config.selectionMode === m.id
+                          ? 'bg-cyan-950/60 border-cyan-500 text-cyan-300 font-semibold'
+                          : 'bg-slate-900 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {[5, 8, 12].map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => setConfig((c) => ({ ...c, portfolioSize: sz }))}
+                      className={`py-1 text-[11px] font-mono rounded border cursor-pointer ${
+                        config.portfolioSize === sz
+                          ? 'bg-slate-800 border-cyan-500 text-cyan-300'
+                          : 'bg-slate-900 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {sz} boletos
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] font-mono mb-1">
+                  <span className="text-slate-400">Índice Anti-Popularidad (EV)</span>
+                  <span className="text-emerald-300 tabular-nums">
+                    {config.antiPopularityWeight === 0
+                      ? 'Off'
+                      : config.antiPopularityWeight >= 0.6
+                      ? 'EV Máx'
+                      : 'Equil.'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {[
+                    { val: 0, label: 'Off (0%)' },
+                    { val: 0.35, label: 'Equil. 35%' },
+                    { val: 0.7, label: 'EV 70%' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      onClick={() => setConfig((c) => ({ ...c, antiPopularityWeight: opt.val }))}
+                      className={`py-1 text-[11px] font-mono rounded border cursor-pointer ${
+                        Math.abs(config.antiPopularityWeight - opt.val) < 0.05
+                          ? 'bg-slate-800 border-emerald-500 text-emerald-300'
+                          : 'bg-slate-900 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] font-mono mb-1">
+                  <span className="text-slate-400">Bagging Multi-Semilla</span>
+                  <span className="text-cyan-300 tabular-nums">{config.baggingSeeds}x red(es)</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {[
+                    { val: 1, label: '1x Rápido' },
+                    { val: 3, label: '3x Estable (Bag)' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      disabled={isTraining}
+                      onClick={() => setConfig((c) => ({ ...c, baggingSeeds: opt.val }))}
+                      className={`py-1 text-[11px] font-mono rounded border cursor-pointer ${
+                        config.baggingSeeds === opt.val
+                          ? 'bg-slate-800 border-cyan-500 text-cyan-300'
+                          : 'bg-slate-900 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
 
-          {/* Combo Structural Filter Toggle */}
-          <label className="flex items-start gap-2 pt-2 border-t border-slate-800 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={config.applyStructuralFilters}
-              onChange={(e) => setConfig((c) => ({ ...c, applyStructuralFilters: e.target.checked }))}
-              className="mt-0.5 accent-cyan-500"
-            />
-            <span className="text-xs text-slate-300 leading-snug">
-              Respetar rango de suma [{diagnostics.sumDistribution.rangeMin}–{diagnostics.sumDistribution.rangeMax}], paridad, decenas y máx. consecutivos
-            </span>
-          </label>
+          {/* Toggles: Structural Filters + Historical Regime Segmentation */}
+          <div className="space-y-2 pt-2 border-t border-slate-800">
+            <label className="flex items-start gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.applyStructuralFilters}
+                onChange={(e) => setConfig((c) => ({ ...c, applyStructuralFilters: e.target.checked }))}
+                className="mt-0.5 accent-cyan-500"
+              />
+              <span className="text-xs text-slate-300 leading-snug">
+                Respetar rango de suma [{diagnostics.sumDistribution.rangeMin}–{diagnostics.sumDistribution.rangeMax}], paridad, decenas y máx. consecutivos
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={isTraining}
+                checked={config.autoRegimeSegmentation}
+                onChange={(e) => setConfig((c) => ({ ...c, autoRegimeSegmentation: e.target.checked }))}
+                className="mt-0.5 accent-cyan-500"
+              />
+              <span className="text-xs text-slate-300 leading-snug">
+                Segmentar cambios de régimen histórico{' '}
+                <span className="block text-[10px] font-mono text-cyan-400/90 mt-0.5">
+                  {diagnostics.regimeInfo.reason}
+                </span>
+              </span>
+            </label>
+          </div>
 
           {/* Train / Cancel Trigger */}
           <div className="pt-2 border-t border-slate-800 space-y-2">
@@ -952,8 +1323,10 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
 
             <div className="text-[11px] font-mono text-slate-400 space-y-1 pt-1">
               <div className="flex justify-between">
-                <span>Bolas Señal (SNR alto):</span>
-                <span className="text-emerald-400 tabular-nums">{diagnostics.synchrony.signalBallsCount}</span>
+                <span>Bolas Señal (FDR q≤0.15):</span>
+                <span className="text-emerald-400 tabular-nums">
+                  {diagnostics.synchrony.signalBallsCount} ({diagnostics.synchrony.fdrSignificantCount} FDR)
+                </span>
               </div>
               <div className="flex justify-between">
                 <span>Bolas Ruido Mixto:</span>
@@ -964,13 +1337,21 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                 <span className="text-rose-400 tabular-nums">{diagnostics.synchrony.noiseBallsCount}</span>
               </div>
               {trainingResult && (
-                <div className="flex justify-between pt-1 border-t border-slate-800/70">
-                  <span>Checkpoint Óptimo:</span>
-                  <span className="text-cyan-300 tabular-nums">
-                    Época {trainingResult.bestEpoch}/{trainingResult.epochHistory.length}
-                    {trainingResult.earlyStopped ? ' (Early Stop)' : ''}
-                  </span>
-                </div>
+                <>
+                  <div className="flex justify-between pt-1 border-t border-slate-800/70">
+                    <span>Checkpoint / Bagging:</span>
+                    <span className="text-cyan-300 tabular-nums">
+                      Ép.{trainingResult.bestEpoch} · {trainingResult.baggingSeeds}x
+                      {trainingResult.earlyStopped ? ' (ES)' : ''}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Calibración (T / ECE):</span>
+                    <span className="text-slate-200 tabular-nums">
+                      T={trainingResult.calibrationTemperature.toFixed(2)} · {(trainingResult.valEce * 100).toFixed(2)}%
+                    </span>
+                  </div>
+                </>
               )}
             </div>
           </div>
@@ -1238,6 +1619,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                         { key: 'cvRatio', label: 'CV/Azar' },
                         { key: 'spectralSnr', label: 'SNR' },
                         { key: 'permutationPValue', label: 'p-val' },
+                        { key: 'fdrQValue', label: 'FDR q' },
                         { key: 'splitHalfStability', label: 'Estab.' },
                         { key: 'probability', label: trainingResult ? 'P(Red)' : 'Frec.' },
                       ].map((col) => (
@@ -1302,6 +1684,13 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                           <td className="px-2 py-1.5 text-slate-400">{row.permutationPValue.toFixed(2)}</td>
                           <td
                             className={`px-2 py-1.5 ${
+                              row.fdrQValue <= 0.15 ? 'text-emerald-400 font-semibold' : 'text-slate-500'
+                            }`}
+                          >
+                            {row.fdrQValue.toFixed(2)}
+                          </td>
+                          <td
+                            className={`px-2 py-1.5 ${
                               row.splitHalfStability >= 0.72
                                 ? 'text-emerald-400'
                                 : row.splitHalfStability < 0.45
@@ -1336,7 +1725,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                     </h3>
                     {inspectedDiag && (
                       <p className="text-[11px] font-mono text-slate-400">
-                        Ciclo est. {inspectedDiag.estimatedPeriod.toFixed(2)} · 1ªM:{inspectedDiag.half1Period.toFixed(1)} / 2ªM:{inspectedDiag.half2Period.toFixed(1)} · Estab. {(inspectedDiag.splitHalfStability * 100).toFixed(0)}%
+                        T̂={inspectedDiag.estimatedPeriod.toFixed(2)} · 1ªM:{inspectedDiag.half1Period.toFixed(1)}/2ªM:{inspectedDiag.half2Period.toFixed(1)} · FDR q={inspectedDiag.fdrQValue.toFixed(2)}
                       </p>
                     )}
                   </div>
@@ -1793,7 +2182,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
             })()}
           </div>
 
-          {/* Row 5: Walk-Forward Out-of-Sample Ticket Backtest (20% Unseen Draws) */}
+          {/* Row 5: Walk-Forward Out-of-Sample Ticket + Portfolio Backtest (Zero-Leak Unseen Draws) */}
           {trainingResult?.oosTicketBacktest && (() => {
             const bt = trainingResult.oosTicketBacktest;
             const avgDiff = bt.avgHitsPerDraw - bt.theoreticalAvgHits;
@@ -1804,22 +2193,23 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                     <ShieldCheck className="w-4 h-4 text-cyan-400" />
                     <div>
                       <h3 className="text-xs uppercase tracking-wider font-mono text-slate-200 font-semibold">
-                        Backtest Walk-Forward de Boletos (20% Validación OOS · {bt.drawsTested} sorteos)
+                        Backtest Walk-Forward OOS · Cero Fuga ({bt.drawsTested} sorteos futuros)
                       </h3>
                       <p className="text-[11px] text-slate-400">
-                        Simula el Boleto #1 causal y la captura Top-10 sorteo a sorteo sobre futuro estrictamente no visto vs. probabilidad Hipergeométrica pura.
+                        Simula causalmente el Boleto #1 y la Cartera Top-5 diversificada usando únicamente suma, consecutivos, decenas y lift pasados antes de cada sorteo.
                       </p>
                     </div>
                   </div>
                   <span className="text-[11px] font-mono tabular-nums text-slate-300">
-                    Máx aciertos en un sorteo: <strong className="text-emerald-400">{bt.maxHitsInDraw}</strong>
+                    Máx #1: <strong className="text-emerald-400">{bt.maxHitsInDraw}</strong> · Máx Cartera 5:{' '}
+                    <strong className="text-cyan-300">{bt.portfolioMaxHitsInDraw}</strong>
                     {bt.bestDrawDate ? ` (${bt.bestDrawDate})` : ''}
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 font-mono tabular-nums">
+                <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono tabular-nums">
                   <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
-                    <div className="text-[10px] uppercase text-slate-400">Aciertos Medios / Boleto</div>
+                    <div className="text-[10px] uppercase text-slate-400">Aciertos Medios #1</div>
                     <div className="text-base font-bold text-slate-100 mt-0.5">
                       {bt.avgHitsPerDraw.toFixed(3)}{' '}
                       <span className={`text-xs ${avgDiff >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
@@ -1831,7 +2221,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                   </div>
 
                   <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
-                    <div className="text-[10px] uppercase text-slate-400">Sorteos ≥ 1 Acierto</div>
+                    <div className="text-[10px] uppercase text-slate-400">Sorteos ≥ 1 Ac. (#1)</div>
                     <div className="text-base font-bold text-cyan-300 mt-0.5">{bt.atLeast1HitPct.toFixed(1)}%</div>
                     <div className="text-[11px] text-slate-400">
                       Azar teórico: {bt.theoreticalAtLeast1HitPct.toFixed(1)}%
@@ -1839,10 +2229,12 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                   </div>
 
                   <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
-                    <div className="text-[10px] uppercase text-slate-400">Sorteos ≥ 2 Aciertos</div>
-                    <div className="text-base font-bold text-slate-100 mt-0.5">{bt.atLeast2HitsPct.toFixed(1)}%</div>
+                    <div className="text-[10px] uppercase text-slate-400">Mejor Boleto Cartera 5</div>
+                    <div className="text-base font-bold text-slate-100 mt-0.5">
+                      {bt.portfolioBestAvgHits.toFixed(3)} ac.
+                    </div>
                     <div className="text-[11px] text-slate-400">
-                      Azar teórico: {bt.theoreticalAtLeast2HitsPct.toFixed(1)}%
+                      ≥2 ac.: {bt.portfolioAtLeast2Pct.toFixed(1)}% · ≥3 ac.: {bt.portfolioAtLeast3Pct.toFixed(1)}%
                     </div>
                   </div>
 
@@ -1850,6 +2242,16 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                     <div className="text-[10px] uppercase text-slate-400">Captura Top-10 Red</div>
                     <div className="text-base font-bold text-emerald-400 mt-0.5">{bt.top10CapturePct.toFixed(1)}%</div>
                     <div className="text-[11px] text-slate-400">Azar Top-10: {bt.theoreticalTop10Pct.toFixed(1)}%</div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                    <div className="text-[10px] uppercase text-slate-400">Calibración ECE OOS</div>
+                    <div className="text-base font-bold text-slate-100 mt-0.5">
+                      {(trainingResult.valEce * 100).toFixed(2)}%
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Temp T={trainingResult.calibrationTemperature.toFixed(2)}
+                    </div>
                   </div>
                 </div>
 
@@ -1878,18 +2280,18 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
             );
           })()}
 
-          {/* Row 6: Candidate Winning Combinations (Neural-Cycle Selection + Multi-Pool Coupling) */}
+          {/* Row 6: Candidate Winning Combinations (Wheeling t-if-m + Anti-Popularity EV + Export) */}
           <div className="bg-slate-950 border border-slate-800 rounded-lg p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-xs uppercase tracking-wider font-mono text-slate-200 font-semibold">
-                  Combinaciones Candidatas · Criterio Neural-Cíclico
+                  Cartera {config.selectionMode === 'wheeling' ? 'Wheeling Conjunto t-si-m' : 'Diversificada'} · {effectiveCandidateCombos.length || config.portfolioSize} Boletos (EV Anti-Popularidad)
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Integra probabilidad CycleNet, estabilidad temporal, madurez de fase (φ ≈ 1.0), SNR, lift histórico de pares, decenas y suma gaussiana.
+                  Combina CycleNet ({trainingResult?.baggingSeeds ?? config.baggingSeeds}x bagging), cobertura combinatoria, anti-popularidad (menos botes compartidos) y suma gaussiana.
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {trainingResult && secondaryPool && (
                   <button
                     type="button"
@@ -1902,25 +2304,92 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                       ? `Acoplando ${secondaryPool.pool_id}...`
                       : trainingResult.coupledSecondaryPool
                       ? `Recalcular ${secondaryPool.pool_id}`
-                      : `Acoplar ${secondaryPool.pool_id} (${secondaryPool.numbers_drawn}/${secondaryPool.maximum - secondaryPool.minimum + 1})`}
+                      : `Acoplar ${secondaryPool.pool_id} rotadas`}
                   </button>
                 )}
-                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                  {config.applyStructuralFilters
-                    ? `Rango [${diagnostics.sumDistribution.rangeMin}–${diagnostics.sumDistribution.rangeMax}] · ≤${config.maxConsecutives || '∞'} consec.`
-                    : 'Selección Neural Pura (sin filtro de suma)'}
-                </span>
+                {effectiveCandidateCombos.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleCopyAllPortfolio}
+                      className="px-2 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-mono flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      {copiedAllPortfolio ? (
+                        <Check className="w-3 h-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      {copiedAllPortfolio ? 'Copiada' : 'Copiar Cartera'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportPortfolio('txt')}
+                      className="px-2 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-cyan-300 text-[11px] font-mono flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <FileText className="w-3 h-3" />
+                      TXT
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportPortfolio('csv')}
+                      className="px-2 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-emerald-300 text-[11px] font-mono flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Download className="w-3 h-3" />
+                      CSV
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
+            {trainingResult && effectiveCoverage && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 bg-slate-900/70 border border-slate-800 rounded p-2.5 font-mono tabular-nums text-[11px]">
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Bloque Wheeling</div>
+                  <div className="text-slate-100 font-semibold">
+                    {effectiveCoverage.uniqueBallsUsed} bolas ({effectiveCoverage.blockSize} base)
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Cobertura Pares (2-2)</div>
+                  <div className="text-cyan-300 font-bold">{effectiveCoverage.pairCoveragePct.toFixed(1)}%</div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Cobertura Tríos (3-3)</div>
+                  <div className="text-cyan-300 font-bold">{effectiveCoverage.tripleCoveragePct.toFixed(1)}%</div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">
+                    Garantía ≥3 si {activePool.numbers_drawn} en Top-{effectiveCoverage.blockSize}
+                  </div>
+                  <div className="text-emerald-400 font-bold">
+                    {effectiveCoverage.guarantee3IfKPct.toFixed(1)}%{' '}
+                    <span className="text-slate-500 font-normal">
+                      (≥2: {effectiveCoverage.guarantee2IfKPct.toFixed(0)}%)
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Media EV Anti-Pop</div>
+                  <div className="text-emerald-300 font-bold">
+                    {effectiveCoverage.avgAntiPopularityScore.toFixed(0)}/100
+                  </div>
+                </div>
+              </div>
+            )}
+
             {!trainingResult ? (
               <div className="border border-dashed border-slate-800 rounded p-4 text-xs text-slate-400 font-mono">
-                Entrena la red neuronal en el panel izquierdo para generar y auditar las combinaciones candidatas respetando la distribución de suma y los ciclos detectados.
+                Entrena la red neuronal en el panel izquierdo para generar y auditar la cartera Wheeling respetando suma gaussiana, ciclos y anti-popularidad.
               </div>
             ) : (
               <div className="space-y-2.5">
-                {effectiveCandidateCombos.map((combo) => {
+                {effectiveCandidateCombos.map((combo, idx) => {
                   const coupledSec = trainingResult.coupledSecondaryPool;
+                  const rowBonus =
+                    coupledSec?.rotatedCombos && coupledSec.rotatedCombos.length > 0
+                      ? coupledSec.rotatedCombos[idx % coupledSec.rotatedCombos.length]
+                      : coupledSec?.numbers;
                   return (
                     <div
                       key={combo.rank}
@@ -1939,12 +2408,12 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                             {combo.numbers.map((n) => (
                               <LottoBall key={n} number={n} kind={activePool.kind} size="md" />
                             ))}
-                            {coupledSec && coupledSec.numbers.length > 0 && (
+                            {coupledSec && rowBonus && rowBonus.length > 0 && (
                               <>
                                 <span className="text-xs font-mono text-amber-400 px-1">+</span>
-                                {coupledSec.numbers.map((bn) => (
+                                {rowBonus.map((bn) => (
                                   <LottoBall
-                                    key={`sec_${bn}`}
+                                    key={`sec_${combo.rank}_${bn}`}
                                     number={bn}
                                     kind={coupledSec.poolKind}
                                     size="md"
@@ -1962,6 +2431,17 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                               ? `● Suma en rango (${combo.sum})`
                               : `▲ Fuera de rango (${combo.sum})`}
                           </span>
+                          <span
+                            className={`text-[11px] font-mono tabular-nums ${
+                              combo.antiPopularityScore >= 65
+                                ? 'text-emerald-400'
+                                : combo.antiPopularityScore >= 45
+                                ? 'text-slate-400'
+                                : 'text-rose-400'
+                            }`}
+                          >
+                            · EV {combo.antiPopularityScore}/100
+                          </span>
                         </div>
                         <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-slate-400 pl-9">
                           {combo.reasons.map((r, rIdx) => (
@@ -1972,9 +2452,9 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
 
                       <div className="flex items-center gap-4 pl-9 md:pl-0 shrink-0 font-mono tabular-nums text-xs">
                         <div className="text-right">
-                          <div className="text-[10px] uppercase text-slate-500">Lift / Decenas</div>
+                          <div className="text-[10px] uppercase text-slate-500">EV / Decenas</div>
                           <div className="text-slate-200">
-                            {combo.meanPairLift.toFixed(2)}x · {combo.decadesCovered} dec
+                            {combo.antiPopularityScore} EV · {combo.decadesCovered} dec
                           </div>
                         </div>
                         <div className="text-right">
@@ -1996,7 +2476,7 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                             handleCopyCombo(
                               combo.rank,
                               combo.numbers,
-                              coupledSec?.numbers,
+                              rowBonus,
                               coupledSec?.poolId
                             )
                           }
@@ -2018,6 +2498,189 @@ export const NeuralNetTab: React.FC<NeuralNetTabProps> = ({
                     </div>
                   );
                 })}
+              </div>
+            )}
+          </div>
+
+          {/* Row 7: Manual Ticket Auditor & Anti-Popularity EV Analyzer */}
+          <div className="bg-slate-950 border border-slate-800 rounded-lg p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ClipboardCheck className="w-4 h-4 text-emerald-400" />
+                <div>
+                  <h3 className="text-xs uppercase tracking-wider font-mono text-slate-200 font-semibold">
+                    Auditor de Boleto Propio & Valor Esperado (EV Anti-Popularidad)
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Introduce {activePool.numbers_drawn} números ({activePool.minimum}–{activePool.maximum}) para evaluar si tu combinación evita fechas populares (1–31), progresiones y patrones de bote compartido.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {effectiveCandidateCombos[0] && (
+                  <button
+                    type="button"
+                    onClick={() => setManualTicketInput(effectiveCandidateCombos[0].numbers.join(', '))}
+                    className="px-2.5 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-cyan-300 text-[11px] font-mono cursor-pointer whitespace-nowrap"
+                  >
+                    Cargar Boleto #1
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleGenerateHighEvManualSample}
+                  className="px-2.5 py-1 rounded border border-emerald-700/70 bg-emerald-950/40 hover:bg-emerald-900/50 text-emerald-300 text-[11px] font-mono flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  Sugerir EV Alto
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={manualTicketInput}
+                onChange={(e) => setManualTicketInput(e.target.value)}
+                placeholder={`Ej.: ${Array.from(
+                  { length: activePool.numbers_drawn },
+                  (_, i) => activePool.minimum + i * 7 + 2
+                )
+                  .map((n, idx) => (n > activePool.maximum ? activePool.maximum - idx : n))
+                  .join(', ')}`}
+                className="flex-1 bg-slate-900 border border-slate-700 focus:border-cyan-500 rounded px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none"
+              />
+              {manualTicketInput && (
+                <button
+                  type="button"
+                  onClick={() => setManualTicketInput('')}
+                  className="px-3 py-2 rounded border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-400 text-xs font-mono cursor-pointer"
+                >
+                  Limpiar
+                </button>
+              )}
+            </div>
+
+            {manualAudit && (
+              <div className="space-y-3 pt-1">
+                {manualAudit.numbers.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {manualAudit.numbers.map((n) => (
+                      <LottoBall key={`audit_${n}`} number={n} kind={activePool.kind} size="md" />
+                    ))}
+                    {manualAudit.validationError && (
+                      <span className="text-xs font-mono text-amber-400 ml-2">
+                        {manualAudit.validationError}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {manualAudit.isValid && (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 font-mono tabular-nums">
+                      <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                        <div className="text-[10px] uppercase text-slate-400">EV Anti-Popularidad</div>
+                        <div
+                          className={`text-base font-bold mt-0.5 ${
+                            manualAudit.antiPopularityScore >= 68
+                              ? 'text-emerald-400'
+                              : manualAudit.antiPopularityScore >= 46
+                              ? 'text-amber-300'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          {manualAudit.antiPopularityScore}/100
+                        </div>
+                        <div className="text-[10px] text-slate-400 truncate">{manualAudit.evLabel}</div>
+                      </div>
+
+                      <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                        <div className="text-[10px] uppercase text-slate-400">Suma & Gaussiana</div>
+                        <div
+                          className={`text-base font-bold mt-0.5 ${
+                            manualAudit.inSumRange ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {manualAudit.sum}{' '}
+                          <span className="text-xs font-normal">
+                            (Z={manualAudit.sumZScore >= 0 ? '+' : ''}
+                            {manualAudit.sumZScore.toFixed(2)})
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          Banda: {manualAudit.sumRangeMin}–{manualAudit.sumRangeMax}
+                        </div>
+                      </div>
+
+                      <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                        <div className="text-[10px] uppercase text-slate-400">Estructura</div>
+                        <div className="text-base font-bold text-slate-100 mt-0.5">
+                          {manualAudit.parity}
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          {manualAudit.decadesCovered} dec. · máx {manualAudit.maxConsecRun} consec.
+                        </div>
+                      </div>
+
+                      <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                        <div className="text-[10px] uppercase text-slate-400">Sesgo Cumpleaños</div>
+                        <div className="text-base font-bold text-cyan-300 mt-0.5">
+                          {manualAudit.birthdayCount}/{activePool.numbers_drawn} (≤31)
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          Progr.: {manualAudit.arithmeticPatternCount} · Term. rep.: {manualAudit.endingDigitRepeats}
+                        </div>
+                      </div>
+
+                      <div className="bg-slate-900 border border-slate-800 rounded p-2.5">
+                        <div className="text-[10px] uppercase text-slate-400">Ciclos / Red</div>
+                        <div className="text-base font-bold text-slate-100 mt-0.5">
+                          {manualAudit.meanProb !== null
+                            ? `${(manualAudit.meanProb * 100).toFixed(2)}%`
+                            : `Lift ${manualAudit.meanPairLift.toFixed(2)}x`}
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          Fase {(manualAudit.meanPhase * 100).toFixed(0)}% · Lift {manualAudit.meanPairLift.toFixed(2)}x
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px] font-mono">
+                      <div className="bg-emerald-950/20 border border-emerald-900/50 rounded p-2.5 space-y-1">
+                        <div className="text-emerald-400 font-semibold uppercase text-[10px]">
+                          Fortalezas del Boleto
+                        </div>
+                        {manualAudit.strengths.length === 0 ? (
+                          <div className="text-slate-500">Sin fortalezas estructurales destacadas.</div>
+                        ) : (
+                          manualAudit.strengths.map((s, idx) => (
+                            <div key={idx} className="text-slate-300">
+                              ✓ {s}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                      <div className="bg-amber-950/20 border border-amber-900/50 rounded p-2.5 space-y-1">
+                        <div className="text-amber-400 font-semibold uppercase text-[10px]">
+                          Alertas / Riesgo de Reparto
+                        </div>
+                        {manualAudit.warnings.length === 0 ? (
+                          <div className="text-emerald-300">
+                            ✓ Sin alertas de popularidad ni desequilibrio estructural.
+                          </div>
+                        ) : (
+                          manualAudit.warnings.map((w, idx) => (
+                            <div key={idx} className="text-slate-300">
+                              ▲ {w}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </div>

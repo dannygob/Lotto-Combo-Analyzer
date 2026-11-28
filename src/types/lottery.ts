@@ -799,6 +799,7 @@ export interface BallCycleDiagnostic {
   gapEntropyRatio: number;
   spectralSnr: number;
   permutationPValue: number;
+  fdrQValue: number;
   half1Period: number;
   half2Period: number;
   splitHalfStability: number;
@@ -825,6 +826,7 @@ export interface CrossNumberSynchronySummary {
   signalBallsCount: number;
   mixedBallsCount: number;
   noiseBallsCount: number;
+  fdrSignificantCount: number;
   maxPair: SynchronizedNumberPair | null;
   topPairs: SynchronizedNumberPair[];
 }
@@ -862,6 +864,15 @@ export interface DrawSumDistributionStats {
   bins: DrawSumDistributionBin[];
 }
 
+export interface RegimeSegmentationInfo {
+  applied: boolean;
+  totalRawDraws: number;
+  activeDraws: number;
+  trimmedDraws: number;
+  regimeStartDate: string | null;
+  reason: string;
+}
+
 export interface CycleAnalysisSnapshot {
   lotteryId: string;
   poolId: string;
@@ -873,6 +884,7 @@ export interface CycleAnalysisSnapshot {
   theoreticalRate: number;
   theoreticalMeanGap: number;
   theoreticalCv: number;
+  regimeInfo: RegimeSegmentationInfo;
   sumDistribution: DrawSumDistributionStats;
   pairLiftMatrix: number[][];
   ballDiagnostics: BallCycleDiagnostic[];
@@ -890,6 +902,12 @@ export interface CycleNetConfig {
   noiseSnrThreshold: number;
   sumSigmaBand: number;
   maxConsecutives: number;
+  maxTicketOverlap: number;
+  portfolioSize: number;
+  selectionMode: 'wheeling' | 'diversified';
+  antiPopularityWeight: number;
+  baggingSeeds: number;
+  autoRegimeSegmentation: boolean;
   earlyStoppingPatience: number;
   applyStructuralFilters: boolean;
 }
@@ -926,6 +944,9 @@ export interface CycleNetCandidateCombo {
   meanPairLift: number;
   maxConsecRun: number;
   decadesCovered: number;
+  antiPopularityScore: number;
+  popularityRiskScore: number;
+  birthdayCount: number;
   sum: number;
   sumZScore: number;
   inSumRange: boolean;
@@ -933,6 +954,45 @@ export interface CycleNetCandidateCombo {
   sumRangeMax: number;
   parity: string;
   reasons: string[];
+}
+
+export interface CycleNetPortfolioCoverage {
+  portfolioSize: number;
+  selectionMode: 'wheeling' | 'diversified';
+  blockSize: number;
+  blockNumbers: number[];
+  pairCoveragePct: number;
+  tripleCoveragePct: number;
+  guarantee2IfKPct: number;
+  guarantee3IfKPct: number;
+  uniqueBallsUsed: number;
+  avgAntiPopularityScore: number;
+}
+
+export interface ManualTicketAuditResult {
+  numbers: number[];
+  isValid: boolean;
+  validationError: string | null;
+  sum: number;
+  sumZScore: number;
+  inSumRange: boolean;
+  sumRangeMin: number;
+  sumRangeMax: number;
+  parity: string;
+  decadesCovered: number;
+  maxConsecRun: number;
+  birthdayCount: number;
+  endingDigitRepeats: number;
+  arithmeticPatternCount: number;
+  antiPopularityScore: number;
+  popularityRiskScore: number;
+  evLabel: 'EV Alto (Poco jugado)' | 'EV Equilibrado' | 'EV Bajo (Combinación muy popular)';
+  meanPairLift: number;
+  meanPhase: number;
+  meanProb: number | null;
+  lowNoiseCount: number;
+  strengths: string[];
+  warnings: string[];
 }
 
 export interface CycleNetOosTicketBacktest {
@@ -947,6 +1007,10 @@ export interface CycleNetOosTicketBacktest {
   theoreticalTop10Pct: number;
   maxHitsInDraw: number;
   bestDrawDate: string | null;
+  portfolioBestAvgHits: number;
+  portfolioAtLeast2Pct: number;
+  portfolioAtLeast3Pct: number;
+  portfolioMaxHitsInDraw: number;
   hitDistribution: { hits: number; count: number; pct: number; theoreticalPct: number }[];
 }
 
@@ -964,6 +1028,10 @@ export interface CycleNetTrainingResult {
   fitTimeMs: number;
   bestEpoch: number;
   earlyStopped: boolean;
+  baggingSeeds: number;
+  regimeInfo: RegimeSegmentationInfo;
+  calibrationTemperature: number;
+  valEce: number;
   epochHistory: CycleNetEpochMetric[];
   finalValLogLoss: number;
   finalValBrier: number;
@@ -981,11 +1049,13 @@ export interface CycleNetTrainingResult {
   attentionMatrix: number[][];
   ballPredictions: CycleNetBallPrediction[];
   candidateCombos: CycleNetCandidateCombo[];
+  portfolioCoverage?: CycleNetPortfolioCoverage;
   oosTicketBacktest: CycleNetOosTicketBacktest;
   coupledSecondaryPool?: {
     poolId: string;
     poolKind: PoolKind;
     numbers: number[];
+    rotatedCombos?: number[][];
     meanProb: number;
   } | null;
 }

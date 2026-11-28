@@ -25,6 +25,9 @@ import {
 } from '../../services/lottoEngine';
 import { LottoBall } from '../LottoBall';
 import { StochasticPipelineView } from '../Pipeline/StochasticPipelineView';
+import { TabReportsPanel, TabPdfButton } from '../Reports/TabReportsPanel';
+import { buildDashboardTabReport } from '../../services/tabReportService';
+import { downloadSingleTabPdf } from '../../services/pdfReportGenerator';
 import {
   Sparkles,
   BrainCircuit,
@@ -241,8 +244,26 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
         </div>
 
-        {/* Global Expand / Collapse Buttons */}
-        <div className="flex items-center gap-2 self-end md:self-center">
+        {/* Global Expand / Collapse & Dashboard PDF Buttons */}
+        <div className="flex flex-wrap items-center gap-2 self-end md:self-center">
+          <TabPdfButton
+            label="PDF Dashboard (Top 5)"
+            disabled={activeDraws.length === 0}
+            onGenerate={() => {
+              const activeLottery = lotteries.find((l) => l.lottery_id === selectedLotteryId);
+              if (!activeLottery) return;
+              const rep = buildDashboardTabReport({
+                lottery: activeLottery,
+                draws: activeDraws,
+                ruleset: getActiveOrDefaultRuleset(),
+                prediction,
+                pipelineResult,
+                calibrationMethod,
+                ensembleStrategy,
+              });
+              downloadSingleTabPdf(rep);
+            }}
+          />
           <button
             type="button"
             onClick={() => handleToggleAll(false)}
@@ -263,6 +284,18 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Centro de Reportes PDF por Pestaña (Pantalla Principal) */}
+      <TabReportsPanel
+        lottery={lotteries.find((l) => l.lottery_id === selectedLotteryId)}
+        draws={activeDraws}
+        ruleset={currentRuleset || getActiveOrDefaultRuleset()}
+        dashboardPrediction={prediction}
+        dashboardPipeline={pipelineResult}
+        calibrationMethod={calibrationMethod}
+        ensembleStrategy={ensembleStrategy}
+        onNavigateTab={onNavigateTab}
+      />
 
       {/* CARD 0: PIPELINE DE PREDICCIÓN ESTOCÁSTICA (6 PASOS & 7 MODELOS INDIVIDUALES) */}
       {pipelineResult && (

@@ -11,6 +11,9 @@ import {
 import { LottoStorage } from '../../services/storage';
 import { generateAlphaDualBandAnalysis } from '../../services/lottoEngine';
 import { LottoBall } from '../LottoBall';
+import { TabPdfButton } from '../Reports/TabReportsPanel';
+import { buildAlphaLabTabReport } from '../../services/tabReportService';
+import { downloadSingleTabPdf } from '../../services/pdfReportGenerator';
 import {
   FlaskConical,
   Sparkles,
@@ -199,7 +202,24 @@ export const AlphaLabTab: React.FC<AlphaLabTabProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <TabPdfButton
+              label="PDF Alpha Lab (Top 5)"
+              disabled={activeDraws.length === 0}
+              onGenerate={() => {
+                const activeLottery = lotteries.find((l) => l.lottery_id === selectedLotteryId);
+                if (!activeLottery) return;
+                const rep = buildAlphaLabTabReport({
+                  lottery: activeLottery,
+                  draws: activeDraws,
+                  ruleset: activeRuleset,
+                  alphaResult,
+                  strategy,
+                  ensembleStrategy,
+                });
+                downloadSingleTabPdf(rep);
+              }}
+            />
             <button
               onClick={() => setShowExplanation(!showExplanation)}
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700 transition-colors"
